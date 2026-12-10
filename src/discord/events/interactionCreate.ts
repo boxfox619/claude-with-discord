@@ -8,7 +8,7 @@ import {
   type ModalActionRowComponentBuilder,
 } from "discord.js";
 import type { AppConfig, SessionMode } from "../../types.js";
-import { getConfig } from "../../config.js";
+import { getConfig, isAllowedUser } from "../../config.js";
 import type { SessionManager } from "../../claude/sessionManager.js";
 import { createSessionButtons } from "../components/closeAllSessionsButton.js";
 import { createModeSelect } from "../components/modeButtons.js";
@@ -18,6 +18,14 @@ import { handleSettingsButton, handleAddProjectModal } from "../components/setti
 
 export function handleInteractionCreate(_config: AppConfig, sessionManager: SessionManager) {
   return async (interaction: Interaction) => {
+    // Check user whitelist before any interaction (modals, selects, buttons all reach Claude or settings)
+    if (!isAllowedUser(getConfig(), interaction.user.id)) {
+      if (interaction.isRepliable()) {
+        await interaction.reply({ content: "*You are not authorized to use this bot.*", ephemeral: true }).catch(() => {});
+      }
+      return;
+    }
+
     // Handle modal submissions
     if (interaction.isModalSubmit()) {
       const customId = interaction.customId;
@@ -156,7 +164,7 @@ export function handleInteractionCreate(_config: AppConfig, sessionManager: Sess
 
     const customId = interaction.customId;
 
-    // Handle settings buttons (before whitelist check - settings should work for admins)
+    // Handle settings buttons
     if (customId.startsWith("settings:")) {
       await handleSettingsButton(interaction);
       return;
@@ -165,11 +173,6 @@ export function handleInteractionCreate(_config: AppConfig, sessionManager: Sess
     // Get fresh config for hot-reload support
     const config = getConfig();
 
-    // Check user whitelist
-    if (config.allowed_users.length > 0 && !config.allowed_users.includes(interaction.user.id)) {
-      await interaction.reply({ content: "*You are not authorized to use this button.*", ephemeral: true });
-      return;
-    }
 
     // Handle new session button (in parent channel, not thread)
     if (customId === "new_session") {

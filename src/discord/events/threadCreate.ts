@@ -1,6 +1,6 @@
 import type { ThreadChannel } from "discord.js";
 import type { AppConfig } from "../../types.js";
-import { getConfig } from "../../config.js";
+import { getConfig, isAllowedUser } from "../../config.js";
 import type { SessionManager } from "../../claude/sessionManager.js";
 
 export function handleThreadCreate(_config: AppConfig, sessionManager: SessionManager) {
@@ -19,7 +19,7 @@ export function handleThreadCreate(_config: AppConfig, sessionManager: SessionMa
 
     if (starterMessage && !starterMessage.author.bot) {
       // Check user whitelist
-      if (config.allowed_users.length > 0 && !config.allowed_users.includes(starterMessage.author.id)) {
+      if (!isAllowedUser(config, starterMessage.author.id)) {
         await thread.send("*You are not authorized to use this bot.*");
         return;
       }

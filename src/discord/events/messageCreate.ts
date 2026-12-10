@@ -2,7 +2,7 @@ import { ChannelType, type Message, type Attachment } from "discord.js";
 import { exec } from "child_process";
 import sharp from "sharp";
 import type { AppConfig, ImageContent, PendingImage, AudioTranscription } from "../../types.js";
-import { getConfig } from "../../config.js";
+import { getConfig, isAllowedUser } from "../../config.js";
 import type { SessionManager } from "../../claude/sessionManager.js";
 import { isAudioFile, transcribeAudio } from "../../utils/audioTranscriber.js";
 
@@ -224,7 +224,7 @@ export function handleMessageCreate(_config: AppConfig, sessionManager: SessionM
     if (!projectPath) return;
 
     // Check user whitelist
-    if (config.allowed_users.length > 0 && !config.allowed_users.includes(message.author.id)) {
+    if (!isAllowedUser(config, message.author.id)) {
       return;
     }
 

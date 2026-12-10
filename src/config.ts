@@ -316,3 +316,10 @@ export function destroyConfigManager(): void {
 export function onConfigChange(callback: ConfigChangeCallback): void {
   getManager().onConfigChange(callback);
 }
+
+/**
+ * Fail-closed user check: an empty allowed_users list allows nobody.
+ */
+export function isAllowedUser(config: AppConfig, userId: string): boolean {
+  return Array.isArray(config.allowed_users) && config.allowed_users.includes(userId);
+}
