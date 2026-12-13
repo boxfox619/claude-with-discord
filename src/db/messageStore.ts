@@ -2,6 +2,18 @@ import Database from 'better-sqlite3';
 import { join } from 'node:path';
 import { mkdirSync, existsSync } from 'node:fs';
 
+/** 봇이 재시작돼도 스레드를 같은 Claude 세션으로 이어가기 위한 기록 */
+export interface StoredThreadSession {
+  threadId: string;
+  sessionId: string;
+  channelId: string;
+  projectPath: string;
+  mode: string;
+  model: string | null;
+  effort: string | null;
+  isProcessing: boolean;
+}
+
 export interface StoredMessage {
   id: string;
   threadId: string;
@@ -54,6 +66,70 @@ class MessageStore {
         updated_at INTEGER DEFAULT (strftime('%s', 'now'))
       );
     `);
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS thread_sessions (
+        thread_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        project_path TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'action',
+        model TEXT,
+        effort TEXT,
+        is_processing INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER DEFAULT (strftime('%s', 'now'))
+      );
+    `);
+  }
+
+  saveThreadSession(session: StoredThreadSession): void {
+    this.db.prepare(`
+      INSERT INTO thread_sessions (thread_id, session_id, channel_id, project_path, mode, model, effort, is_processing)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(thread_id) DO UPDATE SET
+        session_id = excluded.session_id,
+        channel_id = excluded.channel_id,
+        project_path = excluded.project_path,
+        mode = excluded.mode,
+        model = excluded.model,
+        effort = excluded.effort,
+        is_processing = excluded.is_processing,
+        updated_at = strftime('%s', 'now')
+    `).run(
+      session.threadId, session.sessionId, session.channelId, session.projectPath,
+      session.mode, session.model, session.effort, session.isProcessing ? 1 : 0,
+    );
+  }
+
+  getThreadSession(threadId: string): StoredThreadSession | null {
+    const row = this.db.prepare(`
+      SELECT thread_id as threadId, session_id as sessionId, channel_id as channelId,
+             project_path as projectPath, mode, model, effort, is_processing as isProcessing
+      FROM thread_sessions WHERE thread_id = ?
+    `).get(threadId) as (Omit<StoredThreadSession, 'isProcessing'> & { isProcessing: number }) | undefined;
+    return row ? { ...row, isProcessing: row.isProcessing === 1 } : null;
+  }
+
+  /** 처리 중에 봇이 죽어 끝맺지 못한 스레드 목록 (다음 기동 때 안내용) */
+  listProcessingThreadSessions(): string[] {
+    const rows = this.db.prepare(`SELECT thread_id as threadId FROM thread_sessions WHERE is_processing = 1`).all() as { threadId: string }[];
+    return rows.map((row) => row.threadId);
+  }
+
+  setThreadSessionProcessing(threadId: string, isProcessing: boolean): void {
+    this.db.prepare(`
+      UPDATE thread_sessions SET is_processing = ?, updated_at = strftime('%s', 'now') WHERE thread_id = ?
+    `).run(isProcessing ? 1 : 0, threadId);
+  }
+
+  /** 스레드 정리(7일)보다 넉넉히 지난 기록은 지운다 */
+  cleanupOldThreadSessions(daysOld = 14): number {
+    const cutoffSeconds = Math.floor(Date.now() / 1000) - daysOld * 24 * 60 * 60;
+    return this.db.prepare(`DELETE FROM thread_sessions WHERE updated_at < ?`).run(cutoffSeconds).changes;
+  }
+
+  deleteThreadSession(threadId: string): void {
+    this.db.prepare(`DELETE FROM thread_sessions WHERE thread_id = ?`).run(threadId);
   }
 
   addMessage(message: StoredMessage): void {
@@ -148,6 +224,7 @@ export function getMessageStore(): MessageStore {
     if (!cleanupScheduled) {
       cleanupScheduled = true;
       // Cleanup messages older than 30 days on startup
+      instance.cleanupOldThreadSessions();
       const deleted = instance.cleanupOldMessages(30);
       if (deleted > 0) {
         console.log(`[MessageStore] Cleaned up ${deleted} old messages`);

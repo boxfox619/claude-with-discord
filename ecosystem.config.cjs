@@ -5,12 +5,13 @@ module.exports = {
       script: "dist/index.js",
       cwd: "/Volumes/T7/projects/claude-with-discord",
       instances: 1,
-      exec_mode: "cluster",
+      // fork 모드: cluster 모드는 T7 이 순간 분리됐다 붙으면 워커가 수십 분~몇 시간
+      // "disconnected → SIGINT" 재시작 루프에 빠졌다 (2026-12-14 확인). 인스턴스 1개라 cluster 이점도 없다.
+      exec_mode: "fork",
       autorestart: true,
       watch: false,
       max_memory_restart: "500M",
-      wait_ready: true,
-      listen_timeout: 10000,
+      // wait_ready 제거: 앱이 ready 신호를 보내지 않아 매 기동마다 10초씩 기다리기만 했다
       // 재시작 관련 설정 - 무한 자동 재시작
       min_uptime: "5s",            // 5초 이상 실행되어야 정상 시작으로 간주
       max_restarts: 999999,        // 사실상 무한 자동 재시작

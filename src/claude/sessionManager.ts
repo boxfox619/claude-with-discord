@@ -24,7 +24,7 @@ import { initMcpServerConfig, createMcpServerForSession } from "../mcp/subsessio
 import { formatAssistantMessage, formatResultMessage, generateThreadTitle } from "./messageFormatter.js";
 import { splitMessage, truncateMessage } from "../discord/utils/messageSplitter.js";
 import { createEndSessionButton } from "../discord/components/endSessionButton.js";
-import { getMessageStore } from "../db/messageStore.js";
+import { getMessageStore, type StoredThreadSession } from "../db/messageStore.js";
 import { createModeSelect, getModeDescription } from "../discord/components/modeButtons.js";
 import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } from "../discord/components/permissionButtons.js";
 import { createQuestionComponents, formatQuestionMessage, type Question } from "../discord/components/questionButtons.js";
@@ -33,12 +33,17 @@ import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import { apiKeyCount, credentialEnv, isApiKeyProblem, isApiKeyProblemText, isAuthenticated, markApiKeyOk, markApiKeyResting, pickCredential, refreshToken, refreshBotToken, startLogin, type LoginSession } from "../services/claudeAuth.js";
 
 // API 키 한도 문제로 다음 키로 넘어갈 때 같은 세션을 이어서 처리하게 하는 프롬프트
+const INTERRUPTED_NOTICE = "-# 봇이 다시 시작돼 진행 중이던 작업이 멈췄습니다. 메시지를 보내면 이 대화를 이어서 진행합니다.";
+function isMissingConversation(result: { errors?: unknown }): boolean {
+  return Array.isArray(result.errors) && result.errors.some((e) => String(e).includes("No conversation found"));
+}
 const KEY_SWITCH_CONTINUE_PROMPT = "[System] The previous request was interrupted by an API key limit and has been reconnected with another key. Continue handling the user's last request from where it stopped. Do not mention this notice.";
 
 export type MessageCallback = (threadId: string, role: 'user' | 'assistant' | 'system', content: string, cost?: number) => void;
 
 export class SessionManager {
   private sessions = new Map<string, SessionInfo>();
+  private isShuttingDown = false;
   private pendingModels = new Map<string, string>(); // threadId -> modelId (before session creation)
   private pendingEfforts = new Map<string, string>(); // threadId -> effort (before session creation)
   private cleanupInterval: ReturnType<typeof setInterval>;
@@ -93,6 +98,121 @@ export class SessionManager {
     });
   }
 
+  /**
+   * 봇이 재시작된 뒤 첫 메시지: DB 에 남은 기록으로 같은 Claude 세션을 이어간다.
+   * 프로젝트 경로가 바뀐 스레드는 새로 시작한다.
+   */
+  private restoreSession(threadId: string, projectPath: string): MainSessionInfo | undefined {
+    const stored = this.readStoredSession(threadId);
+    if (!stored || stored.projectPath !== projectPath) return undefined;
+
+    const restored: MainSessionInfo = {
+      sessionId: stored.sessionId,
+      threadId,
+      channelId: stored.channelId,
+      projectPath,
+      query: null,
+      abortController: new AbortController(),
+      totalCostUsd: 0,
+      lastActivityAt: Date.now(),
+      isProcessing: false,
+      mode: stored.mode as SessionMode,
+      model: this.pendingModels.get(threadId) ?? stored.model ?? undefined,
+      effort: this.pendingEfforts.get(threadId) ?? stored.effort ?? undefined,
+      messageQueue: [],
+      isSubsession: false,
+      childSubsessions: new Map(),
+      nextSubsessionId: 1,
+    };
+    this.pendingModels.delete(threadId);
+    this.pendingEfforts.delete(threadId);
+    this.sessions.set(threadId, restored);
+    console.log(`[SessionManager] Restored session ${stored.sessionId} for thread ${threadId}`);
+    return restored;
+  }
+
+  private readStoredSession(threadId: string): StoredThreadSession | null {
+    try {
+      return getMessageStore().getThreadSession(threadId);
+    } catch (err) {
+      console.error(`[SessionManager] Failed to read stored session for ${threadId}:`, err);
+      return null;
+    }
+  }
+
+  /** 메인 세션만 저장한다 (서브세션은 부모가 다시 만든다) */
+  private persistSession(session: SessionInfo): void {
+    if (!isMainSession(session) || !session.sessionId) return;
+    try {
+      getMessageStore().saveThreadSession({
+        threadId: session.threadId,
+        sessionId: session.sessionId,
+        channelId: session.channelId,
+        projectPath: session.projectPath,
+        mode: session.mode,
+        model: session.model ?? null,
+        effort: session.effort ?? null,
+        isProcessing: session.isProcessing,
+      });
+    } catch (err) {
+      console.error(`[SessionManager] Failed to persist session for ${session.threadId}:`, err);
+    }
+  }
+
+  /** 재시작 뒤 아직 메모리에 없는 스레드의 모드 변경은 DB 기록에 바로 반영한다 */
+  private updateStoredMode(threadId: string, mode: SessionMode): void {
+    const stored = this.readStoredSession(threadId);
+    if (!stored) return;
+    try {
+      getMessageStore().saveThreadSession({ ...stored, mode });
+    } catch (err) {
+      console.error(`[SessionManager] Failed to update stored mode for ${threadId}:`, err);
+    }
+  }
+
+  private markSessionIdle(session: SessionInfo): void {
+    if (!isMainSession(session)) return;
+    try {
+      getMessageStore().setThreadSessionProcessing(session.threadId, false);
+    } catch (err) {
+      console.error(`[SessionManager] Failed to mark session idle for ${session.threadId}:`, err);
+    }
+  }
+
+  private forgetSession(threadId: string): void {
+    try {
+      getMessageStore().deleteThreadSession(threadId);
+    } catch (err) {
+      console.error(`[SessionManager] Failed to forget session for ${threadId}:`, err);
+    }
+  }
+
+  /**
+   * 기동 직후: 작업 중에 봇이 죽은 스레드에 중단 안내를 남긴다.
+   * (정상 종료 때는 gracefulShutdown 이 이미 안내하고 표시를 지운다)
+   */
+  async notifyInterruptedSessions(): Promise<void> {
+    if (!this.client) return;
+    let threadIds: string[] = [];
+    try {
+      threadIds = getMessageStore().listProcessingThreadSessions();
+    } catch (err) {
+      console.error("[SessionManager] Failed to list interrupted sessions:", err);
+      return;
+    }
+    for (const threadId of threadIds) {
+      getMessageStore().setThreadSessionProcessing(threadId, false);
+    }
+    for (const threadId of threadIds) {
+      const channel = await this.client.channels.fetch(threadId).catch(() => null);
+      if (!channel || !("send" in channel)) continue;
+      await (channel as ThreadChannel).send(INTERRUPTED_NOTICE).catch(() => {});
+    }
+    if (threadIds.length > 0) {
+      console.log(`[SessionManager] Notified ${threadIds.length} interrupted session(s)`);
+    }
+  }
+
   getSession(threadId: string): SessionInfo | undefined {
     return this.sessions.get(threadId);
   }
@@ -128,6 +248,7 @@ export class SessionManager {
       try {
         session.abortController.abort();
         this.sessions.delete(session.threadId);
+        this.forgetSession(session.threadId);
 
         // Try to archive the thread
         if (this.client) {
@@ -154,6 +275,9 @@ export class SessionManager {
     const session = this.sessions.get(threadId);
     if (session) {
       session.mode = mode;
+      this.persistSession(session);
+    } else {
+      this.updateStoredMode(threadId, mode);
     }
     await thread.send({
       content: `*${getModeDescription(mode)}*`,
@@ -188,6 +312,7 @@ export class SessionManager {
     const session = this.sessions.get(threadId);
     if (session) {
       session.model = model;
+      this.persistSession(session);
       // If session is already active, update the model via SDK
       if (session.query) {
         try {
@@ -213,6 +338,7 @@ export class SessionManager {
     const session = this.sessions.get(threadId);
     if (session) {
       session.effort = effort;
+      this.persistSession(session);
     } else if (effort) {
       this.pendingEfforts.set(threadId, effort);
     } else {
@@ -303,7 +429,8 @@ export class SessionManager {
     authRetried = false,
     keyRetries = 0,
   ): Promise<void> {
-    let session = this.sessions.get(threadId);
+    if (this.isShuttingDown) return;
+    let session = this.sessions.get(threadId) ?? this.restoreSession(threadId, projectPath);
 
     // Check concurrent session limit
     if (!session && this.sessions.size >= this.config.max_concurrent_sessions) {
@@ -674,6 +801,25 @@ export class SessionManager {
               }).catch((err) => {
                 console.error(`Failed to set MCP servers for subsession ${threadId}:`, err);
               });
+            } else if (session) {
+              // 이미 있는 메인 세션: 이번 턴의 query 로 갈아끼우기만 한다
+              // (매 턴 새로 만들면 모델·노력도·모드·대기열·서브세션이 초기화된다)
+              session.sessionId = message.session_id;
+              session.query = response;
+              session.isProcessing = true;
+              if (this.sessions.get(threadId) === session && !session.abortController.signal.aborted) {
+                this.persistSession(session);
+              }
+
+              response.setMcpServers({
+                subsession: {
+                  type: 'sdk',
+                  name: 'subsession',
+                  instance: createMcpServerForSession(session),
+                },
+              }).catch((err) => {
+                console.error(`Failed to set MCP servers for thread ${threadId}:`, err);
+              });
             } else {
               // 메인 세션인 경우: 새 세션 생성
               // Apply pending model if set before session creation
@@ -708,6 +854,7 @@ export class SessionManager {
               };
               this.sessions.set(threadId, sessionInfo);
               session = sessionInfo;
+              this.persistSession(sessionInfo);
 
               // 로컬 터미널에서 같은 세션을 이어갈 수 있도록 resume 명령 안내
               thread
@@ -803,6 +950,8 @@ export class SessionManager {
               keyProblem = { status: r.api_error_status, detail: keyProblem?.detail || String(r.result ?? "") };
               continue;
             }
+            // 되살린 세션의 대화 기록이 없으면 아래 catch 에서 새 세션으로 다시 보낸다 — 오류 카드는 생략
+            if (r.is_error && isMissingConversation(r)) continue;
             if (apiKey) markApiKeyOk(apiKey);
             const resultText = formatResultMessage(message);
             if (session) {
@@ -842,6 +991,24 @@ export class SessionManager {
         keyProblem ??= { detail: errMsg };
         if (await switchApiKey()) return;
       }
+      // 되살린 세션의 대화 기록이 없으면(로컬에서 지웠거나 다른 기기) 새 세션으로 다시 보낸다
+      if (session && errMsg.includes("No conversation found")) {
+        console.warn(`[SessionManager] Stored session ${session.sessionId} missing for ${threadId} — starting fresh`);
+        const queued = session.messageQueue;
+        this.sessions.delete(threadId);
+        this.forgetSession(threadId);
+        handedOff = true;
+        await this.sendMessage(
+          threadId, channelId, projectPath, userMessage, thread,
+          images, pendingImages, audioTranscriptions, userDiscordMessage, authRetried, keyRetries,
+        );
+        const fresh = this.sessions.get(threadId);
+        if (fresh && queued.length > 0) {
+          fresh.messageQueue.push(...queued);
+          if (!fresh.isProcessing) this.processNextQueuedMessage(threadId, thread);
+        }
+        return;
+      }
       const isAuth401 = errMsg.includes("401") || errMsg.includes("authentication_error") || errMsg.includes("Invalid authentication credentials");
 
       // Auth 401 safety net: a spawned cli.js token went stale (rare lineage
@@ -873,6 +1040,7 @@ export class SessionManager {
       if (session && !handedOff) {
         session.isProcessing = false;
         session.query = null;
+        this.markSessionIdle(session);
 
         // Process next queued message. This is the sole queue processor.
         // processNextQueuedMessage calls sendMessage synchronously (up to the first
@@ -1130,6 +1298,7 @@ export class SessionManager {
 
     session.abortController.abort();
     this.sessions.delete(threadId);
+    this.forgetSession(threadId);
     await thread.send(`*Session stopped. Total cost: $${session.totalCostUsd.toFixed(4)}*`);
   }
 
@@ -1204,6 +1373,7 @@ export class SessionManager {
       await thread.send(`*Session ended. Total cost: $${session.totalCostUsd.toFixed(4)}*`);
       this.sessions.delete(threadId);
     }
+    this.forgetSession(threadId);
 
     // Archive the thread
     await thread.setArchived(true);
@@ -1216,6 +1386,7 @@ export class SessionManager {
         console.log(`Cleaning up idle session for thread ${threadId}`);
         session.abortController.abort();
         this.sessions.delete(threadId);
+        this.forgetSession(threadId);
 
         // Notify thread and archive it
         this.notifyAndArchiveIdleSession(threadId, session).catch((err) => {
@@ -1248,72 +1419,31 @@ export class SessionManager {
   }
 
   /**
-   * Gracefully shutdown all sessions with summaries.
+   * 봇 종료: 세션 기록은 DB 에 남겨 재시작 뒤 같은 스레드에서 이어가게 한다.
+   * 작업 중이던 스레드에만 중단 안내를 남긴다 (요약·보관 처리는 하지 않는다).
    */
   async gracefulShutdown(): Promise<void> {
     clearInterval(this.cleanupInterval);
+    this.isShuttingDown = true;
 
-    if (this.sessions.size === 0 || !this.client) {
-      this.sessions.clear();
-      return;
+    const interrupted = Array.from(this.sessions.values())
+      .filter((session) => session.isProcessing && isMainSession(session));
+    for (const session of this.sessions.values()) {
+      session.abortController.abort();
     }
+    console.log(`Shutting down with ${this.sessions.size} session(s), ${interrupted.length} interrupted`);
 
-    console.log(`Gracefully shutting down ${this.sessions.size} active session(s)...`);
-
-    const shutdownPromises = Array.from(this.sessions.entries()).map(
-      async ([threadId, session]) => {
-        try {
-          session.abortController.abort();
-
-          const channel = await this.client!.channels.fetch(threadId).catch(() => null);
-          if (!channel || !("send" in channel)) return;
-
-          const thread = channel as ThreadChannel;
-
-          // Request summary from Claude
-          const summaryResponse = query({
-            prompt:
-              "Summarize this conversation briefly in 2-3 sentences for future reference. Focus on what was discussed and any outcomes. Reply in the same language the user used.",
-            options: {
-              cwd: session.projectPath,
-              permissionMode: "default",
-              maxTurns: 1,
-              maxBudgetUsd: 0.05,
-              resume: session.sessionId,
-              ...(pickCredential() ? { env: credentialEnv(pickCredential()) } : {}),
-              ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
-            },
-          });
-
-          let summary = "";
-          for await (const message of summaryResponse) {
-            if (message.type === "assistant" && message.message.content) {
-              for (const block of message.message.content) {
-                if (block.type === "text") {
-                  summary += block.text;
-                }
-              }
-            }
-          }
-
-          const shutdownMessage = [
-            "**Session closed due to server shutdown**",
-            "",
-            `**Summary:** ${summary || "No summary available."}`,
-            "",
-            `*Total cost: $${session.totalCostUsd.toFixed(4)}*`,
-          ].join("\n");
-
-          await thread.send(shutdownMessage);
-          await thread.setArchived(true);
-        } catch (err) {
-          console.error(`Failed to gracefully close session ${threadId}:`, err);
-        }
-      }
-    );
-
-    await Promise.allSettled(shutdownPromises);
+    if (this.client) {
+      await Promise.allSettled(interrupted.map((session) => this.notifyInterrupted(session)));
+    }
     this.sessions.clear();
+  }
+
+  private async notifyInterrupted(session: SessionInfo): Promise<void> {
+    this.markSessionIdle(session);
+    const channel = await this.client!.channels.fetch(session.threadId).catch(() => null);
+    if (!channel || !("send" in channel)) return;
+    await (channel as ThreadChannel).send(INTERRUPTED_NOTICE).catch(() => {});
   }
 
   destroy(): void {
