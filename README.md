@@ -141,7 +141,7 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 이슈에 `claude-fix` 라벨을 붙이면 봇이 2분 안에 집어 가서 고치고 PR 을 올린다.
 
-1. 토큰(`~/.claude/secrets/github-tokens.env` 의 `GITHUB_TOKEN_BOXFOX`·`GITHUB_TOKEN_SHARD`)이 접근할 수 있는 모든 계정·조직에서 `label:claude-fix` 열린 이슈를 검색한다.
+1. 토큰(`~/.claude/secrets/github-tokens.env` 의 `GITHUB_TOKEN_BOXFOX`, 0xShardPartners 토큰은 쓰지 않음)이 접근할 수 있는 모든 계정·조직에서 `label:claude-fix` 열린 이슈를 검색한다.
 2. **라벨을 붙인 사람이 허용 계정(기본: 토큰 주인)일 때만** 실행한다. 남이 쓴 이슈라도 내가 라벨을 붙이면 돈다.
 3. 기준 브랜치는 `base_branches` 설정 → 없으면 `dev` 가 있으면 `dev`, 아니면 기본 브랜치.
 4. `/Volumes/T7/projects` 아래 로컬 클론을 찾아(없으면 `~/.claude-discord/autofix/repos` 에 클론) `/Volumes/T7/projects/_autofix/<repo>-<번호>` 에 worktree(`claude/issue-<번호>`)를 만든다.

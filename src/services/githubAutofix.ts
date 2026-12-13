@@ -39,7 +39,7 @@ export interface GithubAutofixConfig {
   poll_seconds?: number; // 기본 120
   max_parallel?: number; // 기본 2
   token_file?: string; // 기본 ~/.claude/secrets/github-tokens.env
-  token_envs?: string[]; // 기본 ["GITHUB_TOKEN_BOXFOX", "GITHUB_TOKEN_SHARD"]
+  token_envs?: string[]; // 기본 ["GITHUB_TOKEN_BOXFOX"] (0xShardPartners 는 제외)
   allowed_logins?: string[]; // 라벨을 붙여도 되는 계정. 기본 = 토큰 주인들
   owners?: string[]; // 감시할 계정·조직. 기본 = 토큰이 접근 가능한 전부
   repo_paths?: Record<string, string>; // "owner/repo" → 로컬 클론 (없으면 자동 탐색)
@@ -237,7 +237,7 @@ class GithubAutofixWatcher {
     const cfg = this.cfg!;
     const file = cfg.token_file ?? join(homedir(), ".claude", "secrets", "github-tokens.env");
     const values = readTokenFile(file);
-    const envs = cfg.token_envs ?? ["GITHUB_TOKEN_BOXFOX", "GITHUB_TOKEN_SHARD"];
+    const envs = cfg.token_envs ?? ["GITHUB_TOKEN_BOXFOX"];
     const next: TokenInfo[] = [];
     for (const env of envs) {
       const token = values[env] ?? process.env[env];
