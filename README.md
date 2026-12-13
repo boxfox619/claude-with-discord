@@ -163,3 +163,5 @@ MIT License - see [LICENSE](LICENSE) for details.
   "repo_paths": { "boxfox-lab/foo": "/Volumes/T7/projects/foo" }
 }
 ```
+
+작업 폴더가 `_autofix/` 아래라 자동으로 안 붙는 맥락은 프롬프트에 경로로 넘겨 먼저 읽게 한다: 원본 클론과 상위 폴더의 `CLAUDE.md`·`AGENTS.md`, `prompts/projects/<경로__이름>.md`, 사용자 메모리 인덱스(`~/.claude/projects/-Volumes-T7-projects/memory/MEMORY.md`).

@@ -448,7 +448,7 @@ class GithubAutofixWatcher {
     );
     const trusted = comments.filter((c) => allowed.has(c.user.login.toLowerCase()) && !c.body.startsWith("🤖"));
 
-    const prompt = buildPrompt({ repo, n, issue, worktree, branch, base, bodyFile, titleFile, blockedFile, comments: trusted });
+    const prompt = buildPrompt({ repo, n, issue, worktree, branch, base, bodyFile, titleFile, blockedFile, comments: trusted, localRepo });
     await this.sessionManager.sendMessage(thread.id, cfg.channel_id, worktree, prompt, thread);
 
     // 첫 작업이 끝났다 → push + PR
@@ -520,6 +520,35 @@ async function buildLocalRepoIndex(roots: string[]): Promise<Map<string, string>
   return index;
 }
 
+const PROJECTS_ROOT = "/Volumes/T7/projects";
+const MEMORY_INDEX = join(homedir(), ".claude", "projects", "-Volumes-T7-projects", "memory", "MEMORY.md");
+
+/**
+ * 작업 폴더가 _autofix/ 아래라 Claude 가 자동으로 못 읽는 프로젝트 맥락 파일을 모은다.
+ * - 원본 클론과 상위 폴더(projects 루트까지)의 CLAUDE.md / AGENTS.md (gitignore 된 로컬 문서 포함)
+ * - 봇 역할 프롬프트 prompts/projects/<경로를 __ 로 이은 이름>.md (가장 구체적인 것부터)
+ * - 사용자 메모리 인덱스(피드백·배포 규칙)
+ */
+export function projectContextFiles(localRepo: string): { docs: string[]; rolePrompts: string[]; memoryIndex?: string } {
+  const docs: string[] = [];
+  const rolePrompts: string[] = [];
+  const repoPath = resolve(localRepo);
+  if (repoPath.startsWith(PROJECTS_ROOT + "/")) {
+    const rel = repoPath.slice(PROJECTS_ROOT.length + 1).split("/");
+    for (let i = rel.length; i >= 1; i--) {
+      const dir = join(PROJECTS_ROOT, ...rel.slice(0, i));
+      for (const f of ["CLAUDE.md", "AGENTS.md", "CLAUDE.local.md"]) {
+        if (existsSync(join(dir, f))) docs.push(join(dir, f));
+      }
+      const prompt = join(ROOT, "prompts", "projects", `${rel.slice(0, i).join("__")}.md`);
+      if (existsSync(prompt)) rolePrompts.push(prompt);
+    }
+  } else {
+    for (const f of ["CLAUDE.md", "AGENTS.md"]) if (existsSync(join(repoPath, f))) docs.push(join(repoPath, f));
+  }
+  return { docs, rolePrompts, memoryIndex: existsSync(MEMORY_INDEX) ? MEMORY_INDEX : undefined };
+}
+
 function buildPrompt(p: {
   repo: string;
   n: number;
@@ -531,7 +560,17 @@ function buildPrompt(p: {
   titleFile: string;
   blockedFile: string;
   comments: { user: { login: string }; body: string; created_at: string }[];
+  localRepo: string;
 }): string {
+  const ctx = projectContextFiles(p.localRepo);
+  const ctxLines = [
+    `- 원본 저장소(로컬): ${p.localRepo} — 작업 폴더에 없는 gitignore 된 문서·설정은 여기서 읽기만 합니다(수정 금지).`,
+    ...ctx.rolePrompts.map((f) => `- 프로젝트 역할 프롬프트: ${f}`),
+    ...ctx.docs.map((f) => `- 프로젝트 문서: ${f}`),
+    ...(ctx.memoryIndex
+      ? [`- 사용자 메모리 인덱스: ${ctx.memoryIndex} — 이 저장소·프로젝트와 관련된 항목(특히 feedback_*, 배포·브랜치·문구 규칙)의 파일을 열어 읽고 따릅니다.`]
+      : []),
+  ].join("\n");
   const comments = p.comments.length
     ? p.comments.map((c) => `- ${c.user.login} (${c.created_at}):\n${c.body}`).join("\n\n")
     : "(없음)";
@@ -553,9 +592,13 @@ ISSUE>>>
 ${comments}
 COMMENTS>>>
 
+## 프로젝트 맥락 (코드를 보기 전에 먼저 읽기)
+작업 폴더가 프로젝트 폴더 밖(_autofix)이라 아래 파일이 자동으로 붙지 않습니다. 직접 읽고 그 프로젝트의 작업 방식(브랜치·커밋·테스트·문구·금지사항)을 그대로 따르세요. 아래 규칙과 부딪히면 아래 규칙(운영·배포·push 금지)이 우선입니다.
+${ctxLines}
+
 ## 규칙
 1. 이 작업 폴더 안의 코드만 고칩니다. 운영 서버·DB·배포·Jenkins·외부 서비스는 건드리지 않습니다. git push 와 PR 생성은 봇이 하니 직접 하지 마세요.
-2. 먼저 CLAUDE.md / README 와 관련 코드를 읽고 원인을 찾습니다. 테스트에 의존성이 필요하면 lockfile 대로 설치합니다(npm ci / pnpm install --frozen-lockfile / yarn install --frozen-lockfile).
+2. 위 맥락 파일과 작업 폴더의 CLAUDE.md / README, 관련 코드와 최근 git log 를 읽고 원인을 찾습니다. 기존 코드 스타일·폴더 구조·테스트 방식을 따릅니다. 테스트에 의존성이 필요하면 lockfile 대로 설치합니다(npm ci / pnpm install --frozen-lockfile / yarn install --frozen-lockfile).
 3. 원인을 고치는 최소 수정을 합니다. 관련 테스트·타입체크·린트를 실행하고, 가능하면 재현 테스트를 추가합니다.
 4. conventional commit 형식(예: \`fix(scope): ...\`)으로 커밋합니다. 커밋 메시지 끝에 \`Co-Authored-By: Claude <noreply@anthropic.com>\` 줄을 넣습니다. 작업 폴더에 커밋 안 된 변경을 남기지 않습니다.
 5. PR 제목 한 줄을 ${p.titleFile} 에, PR 설명을 ${p.bodyFile} 에 한국어(합니다체)로 씁니다. 설명은 \`## 문제\` / \`## 해결\` / \`## 확인\`(실행한 명령과 결과) / \`## 남은 확인\` 네 부분입니다.
