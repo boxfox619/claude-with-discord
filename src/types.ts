@@ -31,7 +31,10 @@ export interface QueuedMessage {
   userDiscordMessage?: Message;
 }
 
+import type { GithubAutofixConfig } from "./services/githubAutofix.js";
+
 export interface AppConfig {
+  github_autofix?: GithubAutofixConfig;  // GitHub 이슈 자동 수정 (claude-fix 라벨 → PR)
   channel_project_map: Record<string, string>;
   channel_system_prompts: Record<string, string>;
   global_context?: string;

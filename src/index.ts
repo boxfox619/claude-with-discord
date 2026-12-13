@@ -7,6 +7,7 @@ import {
   setErrorNotifierClient,
 } from "./errorNotifier.js";
 import { VisualizationServer } from "./web/server.js";
+import { startGithubAutofix, stopGithubAutofix } from "./services/githubAutofix.js";
 import { closeMessageStore } from "./db/messageStore.js";
 import { loadApiKeys, startTokenAutoRefresh, stopTokenAutoRefresh, startBotTokenManager, stopBotTokenManager, startApiKeyMonitor, stopApiKeyMonitor } from "./services/claudeAuth.js";
 
@@ -62,6 +63,7 @@ if (apiKeys.length > 0) {
 
 client.once("ready", () => {
   const config = getConfig();
+  startGithubAutofix(client, sessionManager);
   if (config.visualization_enabled && config.visualization_password) {
     visualizationServer = new VisualizationServer(sessionManager, client);
 
@@ -102,6 +104,7 @@ async function shutdown() {
     console.error("Error during graceful shutdown:", err);
   }
 
+  stopGithubAutofix();
   stopTokenAutoRefresh();
   stopBotTokenManager();
   stopApiKeyMonitor();

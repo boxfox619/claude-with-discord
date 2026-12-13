@@ -136,3 +136,30 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 - Built with [Claude Agent SDK](https://github.com/anthropics/claude-agent-sdk)
 - Powered by [discord.js](https://discord.js.org/)
+
+## GitHub 이슈 자동 수정 (`github_autofix`)
+
+이슈에 `claude-fix` 라벨을 붙이면 봇이 2분 안에 집어 가서 고치고 PR 을 올린다.
+
+1. 토큰(`~/.claude/secrets/github-tokens.env` 의 `GITHUB_TOKEN_BOXFOX`·`GITHUB_TOKEN_SHARD`)이 접근할 수 있는 모든 계정·조직에서 `label:claude-fix` 열린 이슈를 검색한다.
+2. **라벨을 붙인 사람이 허용 계정(기본: 토큰 주인)일 때만** 실행한다. 남이 쓴 이슈라도 내가 라벨을 붙이면 돈다.
+3. 기준 브랜치는 `base_branches` 설정 → 없으면 `dev` 가 있으면 `dev`, 아니면 기본 브랜치.
+4. `/Volumes/T7/projects` 아래 로컬 클론을 찾아(없으면 `~/.claude-discord/autofix/repos` 에 클론) `/Volumes/T7/projects/_autofix/<repo>-<번호>` 에 worktree(`claude/issue-<번호>`)를 만든다.
+5. `channel_id` 채널에 `🔧 repo#번호 제목` 스레드를 열고 그 폴더에서 Claude 세션을 돌린다. 스레드에 말하면 이어서 고친다.
+6. 끝나면 `scripts/autofix-push.mjs` 가 push 하고 PR 을 만든다(`Closes #번호`). 스레드에서 추가로 고친 뒤 같은 스크립트를 다시 돌리면 PR 이 갱신된다.
+
+이슈 라벨이 상태다: `claude-working` → `claude-pr` 또는 `claude-blocked`(못 고침·중단, 이유는 이슈 코멘트). **다시 시키려면 `claude-blocked` 를 떼면 된다.**
+
+```jsonc
+"github_autofix": {
+  "enabled": true,
+  "channel_id": "<디스코드 채널 ID>",
+  "label": "claude-fix",          // 선택
+  "poll_seconds": 120,             // 선택
+  "max_parallel": 2,               // 선택
+  "allowed_logins": ["boxfox619"], // 선택, 기본 = 토큰 주인
+  "owners": ["boxfox-lab"],        // 선택, 기본 = 접근 가능한 전부
+  "base_branches": { "boxfox-lab/foo": "main" },
+  "repo_paths": { "boxfox-lab/foo": "/Volumes/T7/projects/foo" }
+}
+```

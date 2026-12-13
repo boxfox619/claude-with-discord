@@ -5,6 +5,7 @@ import type { AppConfig, ImageContent, PendingImage, AudioTranscription } from "
 import { getConfig, isAllowedUser } from "../../config.js";
 import type { SessionManager } from "../../claude/sessionManager.js";
 import { isAudioFile, transcribeAudio } from "../../utils/audioTranscriber.js";
+import { getAutofixWorktreeForThread } from "../../services/githubAutofix.js";
 
 const SUPPORTED_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MAX_IMAGE_SIZE_BYTES = 5 * 1024 * 1024; // 5MB limit for Claude API
@@ -211,7 +212,11 @@ export function handleMessageCreate(_config: AppConfig, sessionManager: SessionM
     const isSubsessionThread = thread.name.startsWith("[Sub:");
 
     // Get project path - either from channel map or from existing session (for subsessions)
-    let projectPath = config.channel_project_map[parentId];
+    // 자동 수정 스레드는 이슈별 작업 폴더(worktree)에서 이어간다
+    let projectPath =
+      sessionManager.getSession(thread.id)?.projectPath ??
+      getAutofixWorktreeForThread(thread.id) ??
+      config.channel_project_map[parentId];
 
     // For subsession threads, get project path from the existing session
     if (!projectPath && isSubsessionThread) {
