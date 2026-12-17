@@ -39,6 +39,43 @@ function isMissingConversation(result: { errors?: unknown }): boolean {
 }
 const KEY_SWITCH_CONTINUE_PROMPT = "[System] The previous request was interrupted by an API key limit and has been reconnected with another key. Continue handling the user's last request from where it stopped. Do not mention this notice.";
 
+// 프롬프트 캐시는 마지막 호출 뒤 일정 시간(5분 또는 1시간)이 지나면 식는다. 그 뒤 첫 호출은 대화 전체를 캐시에 다시 쓴다.
+// 구독 로그인은 1시간, API 키는 5분 캐시를 쓰므로 호출 usage 에 찍힌 값을 따른다.
+const CACHE_TTL_5M_MS = 5 * 60_000;
+const CACHE_TTL_1H_MS = 60 * 60_000;
+// 「대화 압축」 버튼은 이 크기 이상일 때만 보여준다
+const COMPACT_BUTTON_MIN_TOKENS = 50_000;
+
+type TokenUsage = {
+  input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation?: { ephemeral_5m_input_tokens?: number; ephemeral_1h_input_tokens?: number };
+};
+
+/** 이 호출이 캐시에 쓴 TTL. 캐시에 쓴 게 없으면 알 수 없다 */
+function cacheTtlOf(usage: TokenUsage | undefined): number | undefined {
+  const c = usage?.cache_creation;
+  if (!c) return undefined;
+  if ((c.ephemeral_1h_input_tokens ?? 0) > 0) return CACHE_TTL_1H_MS;
+  if ((c.ephemeral_5m_input_tokens ?? 0) > 0) return CACHE_TTL_5M_MS;
+  return undefined;
+}
+
+/** API 호출 한 번에 실린 대화 크기 */
+function contextTokensOf(usage: TokenUsage | undefined): number | undefined {
+  if (!usage) return undefined;
+  const total = (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0);
+  return total > 0 ? total : undefined;
+}
+
+/** 24만 · 3.2만 · 8천 */
+export function formatTokensKo(tokens: number): string {
+  if (tokens >= 100_000) return `${Math.round(tokens / 10_000)}만`;
+  if (tokens >= 10_000) return `${(tokens / 10_000).toFixed(1).replace(/\.0$/, "")}만`;
+  return `${Math.max(1, Math.round(tokens / 1_000))}천`;
+}
+
 export type MessageCallback = (threadId: string, role: 'user' | 'assistant' | 'system', content: string, cost?: number) => void;
 
 export class SessionManager {
@@ -412,6 +449,106 @@ export class SessionManager {
     }
   }
 
+  private systemPromptFor(session: SessionInfo | undefined) {
+    return session && isSubsession(session) && session.subsessionSystemPrompt
+      ? { type: "preset" as const, preset: "claude_code" as const, append: session.subsessionSystemPrompt }
+      : { type: "preset" as const, preset: "claude_code" as const };
+  }
+
+  /** CLI 에 넘길 env — 인증 정보에 자동 압축 기준을 더한다 */
+  private queryEnv(credential: ReturnType<typeof pickCredential>): Record<string, string | undefined> {
+    return {
+      ...(credentialEnv(credential) ?? process.env),
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(this.config.auto_compact_window ?? 200_000),
+    };
+  }
+
+  /** 캐시가 식었고 대화가 크면, 큰 대화를 통째로 다시 쓰기 전에 먼저 요약한다 */
+  private shouldCompactBeforeTurn(session: SessionInfo): boolean {
+    const minTokens = this.config.idle_compact_min_tokens ?? 120_000;
+    return Boolean(
+      session.sessionId &&
+      session.contextTokens && session.contextTokens >= minTokens &&
+      session.lastTurnEndedAt && Date.now() - session.lastTurnEndedAt > (session.cacheTtlMs ?? CACHE_TTL_5M_MS),
+    );
+  }
+
+  /**
+   * 같은 Claude 세션에 /compact 를 보내 대화를 요약한다.
+   * 실패해도 대화는 그대로 이어갈 수 있으므로 false 만 돌려준다.
+   */
+  private async runCompact(
+    session: SessionInfo,
+    credential: ReturnType<typeof pickCredential>,
+  ): Promise<{ ok: boolean; preTokens?: number; error?: string }> {
+    let compacted = false;
+    let preTokens: number | undefined;
+    let error: string | undefined;
+    try {
+      const response = query({
+        prompt: "/compact",
+        options: {
+          cwd: session.projectPath,
+          permissionMode: this.config.permission_mode,
+          systemPrompt: this.systemPromptFor(session),
+          settingSources: ["user", "project"],
+          maxTurns: 1,
+          abortController: session.abortController,
+          resume: session.sessionId,
+          env: this.queryEnv(credential),
+          ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
+          ...(session.model ? { model: session.model } : {}),
+        },
+      });
+      for await (const message of response) {
+        if (message.type === "system" && message.subtype === "init") {
+          session.sessionId = message.session_id;
+        } else if (message.type === "system" && message.subtype === "compact_boundary") {
+          compacted = true;
+          preTokens = message.compact_metadata.pre_tokens;
+        } else if (message.type === "result" && message.is_error) {
+          error = "errors" in message ? message.errors.join(", ") : message.subtype;
+        }
+      }
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+    if (compacted) {
+      session.contextTokens = undefined; // 다음 호출의 usage 로 다시 채운다
+      if (this.sessions.get(session.threadId) === session) this.persistSession(session);
+    } else if (!session.abortController.signal.aborted) {
+      console.warn(`[SessionManager] Compact failed for thread ${session.threadId}: ${error ?? "no compact boundary"}`);
+    }
+    return { ok: compacted, preTokens, error };
+  }
+
+  /** 「대화 압축」 버튼 */
+  async compactSession(threadId: string, thread: ThreadChannel): Promise<string> {
+    // 봇이 재시작된 뒤 아직 메시지가 없던 스레드는 DB 기록으로 세션을 되살린다
+    const stored = this.sessions.has(threadId) ? null : this.readStoredSession(threadId);
+    const session = this.sessions.get(threadId) ?? (stored ? this.restoreSession(threadId, stored.projectPath) : undefined);
+    if (!session?.sessionId) return "압축할 대화가 없습니다.";
+    if (session.isProcessing) return "작업 중입니다. 끝난 뒤 다시 눌러 주세요.";
+
+    session.isProcessing = true;
+    session.lastActivityAt = Date.now();
+    thread.sendTyping().catch(() => {});
+    try {
+      const before = session.contextTokens;
+      const result = await this.runCompact(session, pickCredential());
+      if (result.ok) {
+        const size = result.preTokens ?? before;
+        await thread.send(`-# 대화를 요약했습니다${size ? ` (${formatTokensKo(size)} 토큰)` : ""}. 다음 메시지부터 요약본으로 이어갑니다.`).catch(() => {});
+        return "압축했습니다.";
+      }
+      return session.abortController.signal.aborted ? "세션이 종료됐습니다." : "압축하지 못했습니다. 잠시 뒤 다시 눌러 주세요.";
+    } finally {
+      session.isProcessing = false;
+      session.lastTurnEndedAt = Date.now();
+      if (session.messageQueue.length > 0) this.processNextQueuedMessage(threadId, thread);
+    }
+  }
+
   /**
    * Send a message to the Claude Code session for this thread.
    * Creates a new session on first message, resumes on subsequent ones.
@@ -745,9 +882,17 @@ export class SessionManager {
       } : undefined;
 
       // 서브세션인 경우 커스텀 시스템 프롬프트 추가
-      const systemPromptConfig = session && isSubsession(session) && session.subsessionSystemPrompt
-        ? { type: "preset" as const, preset: "claude_code" as const, append: session.subsessionSystemPrompt }
-        : { type: "preset" as const, preset: "claude_code" as const };
+      const systemPromptConfig = this.systemPromptFor(session);
+
+      // 쉬는 사이 캐시가 식었고 대화가 크면 먼저 요약한다 (키 전환·인증 재시도로 다시 들어온 경우는 건너뛴다)
+      if (session && keyRetries === 0 && !authRetried && this.shouldCompactBeforeTurn(session)) {
+        const before = session.contextTokens!;
+        const result = await this.runCompact(session, credential);
+        if (result.ok) {
+          await thread.send(`-# 쉬는 동안 대화가 길어(${formatTokensKo(result.preTokens ?? before)} 토큰) 먼저 요약하고 이어갑니다.`).catch(() => {});
+        }
+        if (abortController.signal.aborted) return;
+      }
 
       const response = query({
         prompt: finalPrompt,
@@ -762,7 +907,7 @@ export class SessionManager {
           canUseTool,
           allowedTools: ['mcp__subsession__*'],
           ...(mcpServersConfig ? { mcpServers: mcpServersConfig } : {}),
-          ...(credential ? { env: credentialEnv(credential) } : {}),
+          env: this.queryEnv(credential),
           ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
           ...(session?.sessionId ? { resume: session.sessionId } : {}),
           ...(session?.model || this.pendingModels.get(threadId) ? { model: session?.model ?? this.pendingModels.get(threadId) } : {}),
@@ -890,6 +1035,19 @@ export class SessionManager {
             }
           }
 
+          // 메인 대화의 호출만 센다 (서브에이전트 호출은 parent_tool_use_id 가 있고 대화 크기와 무관하다)
+          if (message.type === "assistant" && !message.parent_tool_use_id && session) {
+            const usage = message.message?.usage as TokenUsage | undefined;
+            const tokens = contextTokensOf(usage);
+            if (tokens) session.contextTokens = tokens;
+            const ttl = cacheTtlOf(usage);
+            if (ttl) session.cacheTtlMs = ttl;
+          }
+          if (message.type === "system" && message.subtype === "compact_boundary") {
+            if (session) session.contextTokens = undefined;
+            thread.send(`-# 대화가 길어져(${formatTokensKo(message.compact_metadata.pre_tokens)} 토큰) 자동으로 요약했습니다.`).catch(() => {});
+          }
+
           if (message.type === "assistant") {
             // 키 한도·크레딧·인증 오류면 Discord 에 보내지 않고 다음 키로 넘길 준비만 한다
             const apiErrorKind = (message as any).error as string | undefined;
@@ -953,7 +1111,10 @@ export class SessionManager {
             // 되살린 세션의 대화 기록이 없으면 아래 catch 에서 새 세션으로 다시 보낸다 — 오류 카드는 생략
             if (r.is_error && isMissingConversation(r)) continue;
             if (apiKey) markApiKeyOk(apiKey);
-            const resultText = formatResultMessage(message);
+            let resultText = formatResultMessage(message);
+            if (session?.contextTokens) {
+              resultText += ` · 대화 ${formatTokensKo(session.contextTokens)} 토큰`;
+            }
             if (session) {
               session.totalCostUsd = message.total_cost_usd;
             }
@@ -963,7 +1124,10 @@ export class SessionManager {
 
             await thread.send({
               content: resultText,
-              components: [createModeSelect(session?.mode ?? "action"), createEndSessionButton()],
+              components: [
+                createModeSelect(session?.mode ?? "action"),
+                createEndSessionButton((session?.contextTokens ?? 0) >= COMPACT_BUTTON_MIN_TOKENS),
+              ],
             });
 
             const isError = (message as any).subtype && (message as any).subtype !== "success";
@@ -1040,6 +1204,7 @@ export class SessionManager {
       if (session && !handedOff) {
         session.isProcessing = false;
         session.query = null;
+        session.lastTurnEndedAt = Date.now();
         this.markSessionIdle(session);
 
         // Process next queued message. This is the sole queue processor.
