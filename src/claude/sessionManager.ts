@@ -525,8 +525,11 @@ export class SessionManager {
   /** 「대화 압축」 버튼 */
   async compactSession(threadId: string, thread: ThreadChannel): Promise<string> {
     // 봇이 재시작된 뒤 아직 메시지가 없던 스레드는 DB 기록으로 세션을 되살린다
+    // (채널의 프로젝트 경로가 바뀌었으면 되살리지 않는다 — 다음 메시지가 새 세션으로 시작하게)
     const stored = this.sessions.has(threadId) ? null : this.readStoredSession(threadId);
-    const session = this.sessions.get(threadId) ?? (stored ? this.restoreSession(threadId, stored.projectPath) : undefined);
+    const currentPath = stored ? this.config.channel_project_map[stored.channelId] : undefined;
+    const session = this.sessions.get(threadId)
+      ?? (stored && currentPath ? this.restoreSession(threadId, currentPath) : undefined);
     if (!session?.sessionId) return "압축할 대화가 없습니다.";
     if (session.isProcessing) return "작업 중입니다. 끝난 뒤 다시 눌러 주세요.";
 
@@ -545,6 +548,7 @@ export class SessionManager {
     } finally {
       session.isProcessing = false;
       session.lastTurnEndedAt = Date.now();
+      this.markSessionIdle(session); // runCompact 가 저장한 작업 중 표시를 지운다
       if (session.messageQueue.length > 0) this.processNextQueuedMessage(threadId, thread);
     }
   }
@@ -891,7 +895,10 @@ export class SessionManager {
         if (result.ok) {
           await thread.send(`-# 쉬는 동안 대화가 길어(${formatTokensKo(result.preTokens ?? before)} 토큰) 먼저 요약하고 이어갑니다.`).catch(() => {});
         }
-        if (abortController.signal.aborted) return;
+        if (abortController.signal.aborted) {
+          this.setReaction(userDiscordMessage, "❌");
+          return;
+        }
       }
 
       const response = query({
