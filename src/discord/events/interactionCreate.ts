@@ -291,6 +291,14 @@ export function handleInteractionCreate(_config: AppConfig, sessionManager: Sess
       return;
     }
 
+    if (customId === "compact_session") {
+      // 압축은 수십 초 걸릴 수 있어 먼저 응답을 미뤄 둔다
+      await interaction.deferReply({ ephemeral: true });
+      const result = await sessionManager.compactSession(channel.id, channel);
+      await interaction.editReply({ content: result }).catch(() => {});
+      return;
+    }
+
     // Handle mode buttons
     if (customId.startsWith("mode_")) {
       const mode = customId.replace("mode_", "") as SessionMode;

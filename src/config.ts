@@ -20,6 +20,8 @@ const DEFAULTS: StoredConfig = {
   max_turns: 50,
   max_concurrent_sessions: 5,
   session_timeout_minutes: 1440,
+  auto_compact_window: 200_000,
+  idle_compact_min_tokens: 120_000,
   allowed_users: [],
   openai_api_key: process.env.OPENAI_API_KEY,
 };

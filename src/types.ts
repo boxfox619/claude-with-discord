@@ -63,6 +63,9 @@ export interface AppConfig {
   visualization_collapsed_channels?: string[];  // List of collapsed channel IDs
   // User-defined channel emojis for visualization
   visualization_channel_emojis?: Record<string, string>;  // channelId -> emoji
+  // 대화 압축(컨텍스트 요약) — 토큰 사용량을 줄이기 위한 기준
+  auto_compact_window?: number;  // 이 토큰 수를 넘으면 Claude Code 가 자동 압축한다 (기본 200000)
+  idle_compact_min_tokens?: number;  // 캐시가 식은 뒤 첫 메시지에서 이 크기 이상이면 먼저 압축한다 (기본 120000)
 }
 
 export interface ChannelDisplayConfig {
@@ -124,6 +127,9 @@ export interface BaseSessionInfo {
   pendingPermission?: PendingPermission;
   pendingImages?: PendingImage[];
   messageQueue: QueuedMessage[];
+  contextTokens?: number;  // 마지막 API 호출에 실린 대화 크기 (입력 + 캐시 쓰기 + 캐시 읽기)
+  lastTurnEndedAt?: number;  // 마지막 턴이 끝난 시각 — 프롬프트 캐시가 식었는지 판단한다
+  cacheTtlMs?: number;  // 이 세션 호출이 쓰는 캐시 유지 시간 (구독 1시간, API 키 5분)
 }
 
 // 메인 세션 전용
