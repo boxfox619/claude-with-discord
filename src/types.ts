@@ -44,6 +44,8 @@ export interface AppConfig {
   max_concurrent_sessions: number;
   session_timeout_minutes: number;
   allowed_users: string[];
+  // 끊긴 세션을 대신 깨우는 봇들. 이 봇이 보낸 메시지 중 FOLLOWUP_PREFIX 로 시작하는 것만 사용자 메시지처럼 처리한다
+  followup_bots?: string[];
   openai_api_key?: string;
   whisper_mode?: "api" | "local";  // "api" uses OpenAI API, "local" uses local whisper CLI
   whisper_model?: string;  // For local mode: tiny, base, small, medium, large

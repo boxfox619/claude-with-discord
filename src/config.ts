@@ -325,3 +325,15 @@ export function onConfigChange(callback: ConfigChangeCallback): void {
 export function isAllowedUser(config: AppConfig, userId: string): boolean {
   return Array.isArray(config.allowed_users) && config.allowed_users.includes(userId);
 }
+
+/** 팔로업 봇 메시지의 머리말. 이 머리말이 없는 봇 메시지(알림·보드 등)는 무시한다. */
+export const FOLLOWUP_PREFIX = "[팔로업]";
+
+/**
+ * 끊긴 세션을 깨우는 봇의 메시지인지. followup_bots 에 든 봇이 FOLLOWUP_PREFIX 로
+ * 시작하는 메시지를 보냈을 때만 true. 비어 있으면 아무 봇도 허용하지 않는다.
+ */
+export function isFollowupBotMessage(config: AppConfig, authorId: string, content: string): boolean {
+  return Array.isArray(config.followup_bots) && config.followup_bots.includes(authorId)
+    && content.trimStart().startsWith(FOLLOWUP_PREFIX);
+}

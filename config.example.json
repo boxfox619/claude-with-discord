@@ -14,6 +14,7 @@
   "max_concurrent_sessions": 20,
   "session_timeout_minutes": 1440,
   "allowed_users": [],
+  "followup_bots": [],
   "tts_enabled": false,
   "tts_voice": "en-US-AriaNeural"
 }
