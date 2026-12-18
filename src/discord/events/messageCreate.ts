@@ -2,7 +2,7 @@ import { ChannelType, type Message, type Attachment } from "discord.js";
 import { exec } from "child_process";
 import sharp from "sharp";
 import type { AppConfig, ImageContent, PendingImage, AudioTranscription } from "../../types.js";
-import { getConfig, isAllowedUser } from "../../config.js";
+import { getConfig, isAllowedUser, isFollowupBotMessage } from "../../config.js";
 import type { SessionManager } from "../../claude/sessionManager.js";
 import { isAudioFile, transcribeAudio } from "../../utils/audioTranscriber.js";
 import { getAutofixWorktreeForThread } from "../../services/githubAutofix.js";
@@ -191,8 +191,9 @@ async function extractMedia(message: Message): Promise<ExtractedMedia> {
 
 export function handleMessageCreate(_config: AppConfig, sessionManager: SessionManager) {
   return async (message: Message) => {
-    // Ignore bot messages
-    if (message.author.bot) return;
+    // Ignore bot messages (팔로업 봇이 머리말을 달아 보낸 메시지만 예외)
+    const followup = message.author.bot && isFollowupBotMessage(getConfig(), message.author.id, message.content);
+    if (message.author.bot && !followup) return;
 
     // Only handle messages in threads
     if (
@@ -229,7 +230,7 @@ export function handleMessageCreate(_config: AppConfig, sessionManager: SessionM
     if (!projectPath) return;
 
     // Check user whitelist
-    if (!isAllowedUser(config, message.author.id)) {
+    if (!followup && !isAllowedUser(config, message.author.id)) {
       return;
     }
 
