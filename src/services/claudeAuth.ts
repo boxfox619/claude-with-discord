@@ -148,7 +148,12 @@ export async function checkSubscriptionLogin(): Promise<boolean> {
     ok = s.loggedIn === true && (usingToken ? s.authMethod === "oauth_token" : s.authMethod === "claude.ai");
     if (ok !== subscriptionReady || !subscriptionChecked) console.log(`[auth] Subscription login ${ok ? `available (${usingToken ? "CLAUDE_SUBSCRIPTION_TOKEN" : `${s.email ?? "?"}, ${s.subscriptionType ?? "?"}`})` : `NOT available (authMethod=${s.authMethod}${usingToken ? "" : " — set CLAUDE_SUBSCRIPTION_TOKEN from \`claude setup-token\` if the CLI login lives in a keychain this process can't read"})`}`);
   } catch {
-    if (subscriptionReady) console.warn("[auth] Subscription login check failed — treating as unavailable");
+    // 출력이 비었거나 JSON 이 아니면(타임아웃·CLI 동시 실행 등) 로그인 여부를 알 수 없다.
+    // 이때 "없음"으로 바꾸면 죽은 API 키로 넘어갔다가 10분 뒤 돌아오기를 반복하므로 직전 판정을 유지한다.
+    if (subscriptionChecked) {
+      console.warn(`[auth] Subscription login check inconclusive — keeping previous state (${subscriptionReady ? "available" : "unavailable"})`);
+      return subscriptionReady;
+    }
   }
   subscriptionReady = ok;
   subscriptionChecked = true;
