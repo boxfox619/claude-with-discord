@@ -14,6 +14,7 @@ const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
 const MAX_TEXT_CHARS = 2000;
 const MIN_TOKEN_LENGTH = 24;
+const MAX_HEADER_CHARS = 800; // 한글은 URL 인코딩하면 9배로 커진다
 
 function isValidToken(header: string | undefined, expected: string): boolean {
   const given = Buffer.from((header ?? "").replace(/^Bearer\s+/i, ""));
@@ -29,17 +30,18 @@ export function startVoiceHttp(manager: VoiceManager, options: { host?: string; 
   }
 
   const app = express();
-  app.use(express.json({ limit: "20kb" }));
-
   app.get("/voice/health", (_req, res) => {
     res.json({ ok: true });
   });
 
+  // 본문을 읽기 전에 토큰부터 본다
+  app.use((req, res, next) => {
+    if (isValidToken(req.header("authorization"), token)) return next();
+    res.status(401).json({ error: "unauthorized" });
+  });
+  app.use(express.json({ limit: "20kb" }));
+
   app.post("/voice/ask", async (req, res) => {
-    if (!isValidToken(req.header("authorization"), token)) {
-      res.status(401).json({ error: "unauthorized" });
-      return;
-    }
     const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
     if (!text || text.length > MAX_TEXT_CHARS) {
       res.status(400).json({ error: "text 가 비었거나 너무 깁니다" });
@@ -57,12 +59,18 @@ export function startVoiceHttp(manager: VoiceManager, options: { host?: string; 
         return;
       }
       res.setHeader("Content-Type", "audio/mpeg");
-      res.setHeader("X-Reply-Text", encodeURIComponent(result.reply));
+      res.setHeader("X-Reply-Text", encodeURIComponent(result.reply.slice(0, MAX_HEADER_CHARS)));
       res.send(audio);
     } catch (err) {
       console.error("[voice] ask failed:", err);
       res.status(500).json({ error: "처리하지 못했습니다" });
     }
+  });
+
+  // 잘못된 JSON 등 — 내부 경로가 담긴 기본 오류 화면 대신 짧게 답한다
+  app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error("[voice] HTTP error:", err instanceof Error ? err.message : err);
+    res.status(400).json({ error: "잘못된 요청입니다" });
   });
 
   const host = options.host ?? DEFAULT_HOST;

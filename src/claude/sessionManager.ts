@@ -108,6 +108,11 @@ export class SessionManager {
     return Boolean(threadId && this.voiceProfile?.threadId === threadId);
   }
 
+  /** 세션에 고른 모델이 없으면 음성 비서 스레드는 음성용 모델을 쓴다 */
+  private modelFor(session: SessionInfo): string | undefined {
+    return session.model ?? (this.isVoiceThread(session.threadId) ? this.voiceProfile?.model : undefined);
+  }
+
   /** subsession 도구에 음성 비서 스레드면 voice 도구를 더한다 */
   private mcpServersFor(threadId: string, session: SessionInfo) {
     const servers: Record<string, { type: 'sdk'; name: string; instance: McpServer }> = {
@@ -533,7 +538,7 @@ export class SessionManager {
           resume: session.sessionId,
           env: this.queryEnv(credential, session.threadId),
           ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
-          ...(session.model ? { model: session.model } : {}),
+          ...(this.modelFor(session) ? { model: this.modelFor(session) } : {}),
         },
       });
       for await (const message of response) {
@@ -574,7 +579,7 @@ export class SessionManager {
     thread.sendTyping().catch(() => {});
     try {
       const before = session.contextTokens;
-      const result = await this.runCompact(session, pickCredential());
+      const result = await this.runCompact(session, pickCredential(this.isVoiceThread(threadId)));
       if (result.ok) {
         const size = result.preTokens ?? before;
         await thread.send(`-# 대화를 요약했습니다${size ? ` (${formatTokensKo(size)} 토큰)` : ""}. 다음 메시지부터 요약본으로 이어갑니다.`).catch(() => {});

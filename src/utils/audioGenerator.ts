@@ -20,7 +20,7 @@ function edgeTtsCliPath(): string | null {
 async function ttsViaCli(cli: string, text: string, voice: string): Promise<Buffer> {
   const out = join(tmpdir(), `tts-${randomUUID()}.mp3`);
   try {
-    await execFileAsync(cli, ["--voice", voice, "--text", text, "--write-media", out], { timeout: CLI_TIMEOUT_MS });
+    await execFileAsync(cli, ["--voice", voice, `--text=${text}`, "--write-media", out], { timeout: CLI_TIMEOUT_MS });
     return await readFile(out);
   } finally {
     await rm(out, { force: true });

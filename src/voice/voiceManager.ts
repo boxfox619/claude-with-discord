@@ -24,6 +24,7 @@ const THREAD_ARCHIVE_MINUTES = 10080; // 1주
 const BUSY_WAIT_MS = 20_000;
 const ANNOUNCE_CHARS = 300;
 const MAX_INPUT_CHARS = 2000;
+const BUSY_REPLY = "앞 일을 아직 정리하고 있어요. 잠시 뒤에 다시 말해 주세요.";
 const TIMEOUT_REPLY = "생각이 길어지고 있어요. 끝나면 디스코드 음성 비서 스레드에 남겨 둘게요.";
 const RESTART_NOTE = "봇이 다시 시작돼 멈췄습니다. 이어서 하려면 후속 지시를 보내세요.";
 
@@ -99,22 +100,29 @@ export class VoiceManager {
     const thread = await this.ensureVoiceThread();
     this.cancelIdleCompact();
     await this.waitUntilIdle(thread.id);
+    // 아직 앞 일(시간 초과된 턴·압축)이 안 끝났으면 대기열에 넣지 않는다 — 넣으면 이번 답이 아닌 앞 답을 읽게 된다
+    if (this.sessions.getSession(thread.id)?.isProcessing) {
+      return { reply: BUSY_REPLY, timedOut: true, elapsedMs: Date.now() - startedAt };
+    }
 
     const announced = this.unannouncedTasks();
     const prompt = this.buildPrompt(text, announced);
     await thread.send(`🎙️ ${text}`).catch(() => {});
 
-    const answer = new Promise<string | null>((resolve) => {
-      this.pendingAsk = { started: false, resolve };
-    });
+    let resolveAnswer: (text: string | null) => void = () => {};
+    const answer = new Promise<string | null>((resolve) => { resolveAnswer = resolve; });
+    const pending: PendingAsk = { started: false, resolve: resolveAnswer };
+    this.pendingAsk = pending;
     this.sessions
       .sendMessage(thread.id, thread.parentId!, this.projectPath, prompt, thread)
       .catch((err) => console.error("[voice] sendMessage failed:", err))
-      .finally(() => this.pendingAsk?.resolve(this.lastText.get(thread.id) ?? null));
+      .finally(() => {
+        if (pending.started) pending.resolve(this.lastText.get(thread.id) ?? null);
+      });
 
     const timeout = sleep(this.config.reply_timeout_ms).then(() => undefined);
     const result = await Promise.race([answer, timeout]);
-    this.pendingAsk = null;
+    if (this.pendingAsk === pending) this.pendingAsk = null;
     const timedOut = result === undefined;
     if (!timedOut) announced.forEach((t) => this.store.update(t.id, { announced: true }));
     this.scheduleIdleCompact(thread);
@@ -151,6 +159,11 @@ export class VoiceManager {
     if (role === "user") {
       this.lastText.delete(threadId);
       if (threadId === this.store.voiceThreadId && this.pendingAsk) this.pendingAsk.started = true;
+      // 대기열에 있던 후속 지시가 이제 시작됐다
+      const task = this.store.findByThread(threadId);
+      if (task && task.status !== "running" && task.status !== "stopped") {
+        this.store.update(task.id, { status: "running", finishedAt: undefined });
+      }
       return;
     }
     if (role === "assistant") {
@@ -214,6 +227,9 @@ export class VoiceManager {
       this.store.update(id, { instructions: `${task.instructions}\n\n[추가 지시]\n${message}` });
       return `작업 #${id} 은 아직 대기 중이라 지시에 덧붙였습니다.`;
     }
+    if (task.status !== "running" && this.runningCount() >= this.config.max_running_tasks) {
+      return `지금 ${this.config.max_running_tasks}개가 돌고 있어 작업 #${id} 은 하나가 끝난 뒤 다시 보내야 합니다.`;
+    }
     this.store.update(id, { status: "running", announced: false, finishedAt: undefined });
     return this.sendToThread(task.threadId, message);
   }
@@ -257,6 +273,8 @@ export class VoiceManager {
       reason: `voice task #${task.id}`,
     });
     this.store.update(task.id, { threadId: thread.id });
+    // 스레드를 만드는 사이 멈추라는 지시가 왔으면 워커를 띄우지 않는다
+    if (this.store.get(task.id)?.status !== "running") return;
     await thread.send(`🎙️ 음성 비서가 맡긴 작업 #${task.id}\n>>> ${task.instructions.slice(0, 1800)}`).catch(() => {});
     if (this.config.worker_model) {
       await this.sessions.setModel(thread.id, this.config.worker_model, this.config.worker_model, thread);
