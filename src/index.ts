@@ -9,6 +9,9 @@ import {
 import { VisualizationServer } from "./web/server.js";
 import { startGithubAutofix, stopGithubAutofix } from "./services/githubAutofix.js";
 import { closeMessageStore } from "./db/messageStore.js";
+import { VoiceManager } from "./voice/voiceManager.js";
+import { startVoiceHttp } from "./voice/voiceHttp.js";
+import type { Server } from "http";
 import { loadApiKeys, startTokenAutoRefresh, stopTokenAutoRefresh, startBotTokenManager, stopBotTokenManager, startApiKeyMonitor, stopApiKeyMonitor } from "./services/claudeAuth.js";
 
 // Setup global error handlers early (before Discord client is ready)
@@ -84,6 +87,20 @@ client.once("ready", () => {
   }
 });
 
+// 음성 비서 (아이패드 시리 단축어 → HTTP)
+let voiceServer: Server | null = null;
+client.once("ready", () => {
+  const voice = getConfig().voice;
+  if (!voice?.enabled) return;
+  const manager = new VoiceManager(client, sessionManager);
+  manager
+    .start()
+    .then(() => {
+      voiceServer = startVoiceHttp(manager, { host: voice.http_host, port: voice.http_port });
+    })
+    .catch((err) => console.error("[voice] Failed to start:", err));
+});
+
 // Graceful shutdown
 let isShuttingDown = false;
 
@@ -104,6 +121,7 @@ async function shutdown() {
     console.error("Error during graceful shutdown:", err);
   }
 
+  voiceServer?.close();
   stopGithubAutofix();
   stopTokenAutoRefresh();
   stopBotTokenManager();

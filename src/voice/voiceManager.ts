@@ -1,0 +1,358 @@
+/**
+ * 음성 비서: 디스코드 스레드 하나에 붙은 대화 세션(소넷)이 작업을 다른 스레드(워커)에 맡기고 관리한다.
+ * 아이패드 시리 단축어 → HTTP(voiceHttp) → ask() → 음성 스레드 세션 → 답을 소리로 돌려준다.
+ */
+import type { Client, ThreadChannel } from "discord.js";
+import { ChannelType } from "discord.js";
+import { getConfig } from "../config.js";
+import type { SessionManager } from "../claude/sessionManager.js";
+import type { VoiceConfig } from "../types.js";
+import { VoiceTaskStore, type VoiceTask } from "./taskStore.js";
+import { createVoiceMcpServer } from "./voiceTools.js";
+import { VOICE_SYSTEM_PROMPT } from "./voicePrompt.js";
+
+const DEFAULTS = {
+  model: "claude-sonnet-5-5",
+  auto_compact_window: 100_000,
+  idle_compact_after_ms: 5 * 60_000,
+  idle_compact_min_tokens: 65_000,
+  max_running_tasks: 3,
+  reply_timeout_ms: 50_000,
+};
+const VOICE_THREAD_NAME = "🎙️ 음성 비서";
+const THREAD_ARCHIVE_MINUTES = 10080; // 1주
+const BUSY_WAIT_MS = 20_000;
+const ANNOUNCE_CHARS = 300;
+const MAX_INPUT_CHARS = 2000;
+const TIMEOUT_REPLY = "생각이 길어지고 있어요. 끝나면 디스코드 음성 비서 스레드에 남겨 둘게요.";
+const RESTART_NOTE = "봇이 다시 시작돼 멈췄습니다. 이어서 하려면 후속 지시를 보내세요.";
+
+export interface VoiceReply {
+  reply: string;
+  timedOut: boolean;
+  elapsedMs: number;
+  contextTokens?: number;
+}
+
+interface PendingAsk {
+  started: boolean;
+  resolve: (text: string | null) => void;
+}
+
+/** 글 보고용 끝줄(결정필요: …)은 소리로 읽지 않는다 */
+const stripStatusLines = (text: string) => text.replace(/^\s*결정필요:.*$/gm, "").trim();
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export class VoiceManager {
+  private readonly store = new VoiceTaskStore();
+  private readonly lastText = new Map<string, string>();
+  private pendingAsk: PendingAsk | null = null;
+  private askChain: Promise<unknown> = Promise.resolve();
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly client: Client,
+    private readonly sessions: SessionManager,
+  ) {}
+
+  private get config(): VoiceConfig & typeof DEFAULTS {
+    return { ...DEFAULTS, ...(getConfig().voice as VoiceConfig) };
+  }
+
+  private get projectPath(): string {
+    const path = getConfig().channel_project_map[this.config.dispatch_channel_id];
+    if (!path) throw new Error("voice.dispatch_channel_id 가 channel_project_map 에 없습니다");
+    return path;
+  }
+
+  async start(): Promise<void> {
+    const thread = await this.ensureVoiceThread();
+    this.registerProfile(thread.id);
+    this.sessions.onMessage((threadId, role, content) => this.onSessionMessage(threadId, role, content));
+    this.recoverAfterRestart();
+    console.log(`[voice] Ready — voice thread ${thread.id}`);
+  }
+
+  private registerProfile(threadId: string): void {
+    this.sessions.setVoiceProfile({
+      threadId,
+      systemPrompt: VOICE_SYSTEM_PROMPT,
+      model: this.config.model,
+      autoCompactWindow: this.config.auto_compact_window,
+      createMcpServer: () => createVoiceMcpServer(this),
+    });
+  }
+
+  // ───────────── 음성 대화 ─────────────
+
+  /** 말 한 번 → 답 한 번. 동시에 들어오면 차례로 처리한다 */
+  ask(text: string): Promise<VoiceReply> {
+    const run = this.askChain.then(() => this.askOnce(text));
+    this.askChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async askOnce(rawText: string): Promise<VoiceReply> {
+    const startedAt = Date.now();
+    const text = rawText.trim().slice(0, MAX_INPUT_CHARS);
+    const thread = await this.ensureVoiceThread();
+    this.cancelIdleCompact();
+    await this.waitUntilIdle(thread.id);
+
+    const announced = this.unannouncedTasks();
+    const prompt = this.buildPrompt(text, announced);
+    await thread.send(`🎙️ ${text}`).catch(() => {});
+
+    const answer = new Promise<string | null>((resolve) => {
+      this.pendingAsk = { started: false, resolve };
+    });
+    this.sessions
+      .sendMessage(thread.id, thread.parentId!, this.projectPath, prompt, thread)
+      .catch((err) => console.error("[voice] sendMessage failed:", err))
+      .finally(() => this.pendingAsk?.resolve(this.lastText.get(thread.id) ?? null));
+
+    const timeout = sleep(this.config.reply_timeout_ms).then(() => undefined);
+    const result = await Promise.race([answer, timeout]);
+    this.pendingAsk = null;
+    const timedOut = result === undefined;
+    if (!timedOut) announced.forEach((t) => this.store.update(t.id, { announced: true }));
+    this.scheduleIdleCompact(thread);
+
+    const spoken = result ? stripStatusLines(result) : "";
+    const reply = timedOut ? TIMEOUT_REPLY : spoken || "답을 받지 못했어요. 디스코드를 확인해 주세요.";
+    const contextTokens = this.sessions.getSession(thread.id)?.contextTokens;
+    const elapsedMs = Date.now() - startedAt;
+    console.log(`[voice] reply in ${elapsedMs}ms (timedOut=${timedOut}, context=${contextTokens ?? "?"} tokens)`);
+    return { reply, timedOut, elapsedMs, contextTokens };
+  }
+
+  private buildPrompt(text: string, finished: VoiceTask[]): string {
+    const now = new Date().toLocaleString("ko-KR", { timeZone: "Asia/Seoul", dateStyle: "full", timeStyle: "short" });
+    const parts = [`[지금 ${now}]`];
+    if (finished.length > 0) {
+      const lines = finished.map((t) => `- #${t.id} 「${t.title}」(${t.status}): ${(t.lastReply ?? "").slice(0, ANNOUNCE_CHARS)}`);
+      parts.push(`[그 사이 끝난 맡긴 일]\n${lines.join("\n")}`);
+    }
+    parts.push(text);
+    return parts.join("\n\n");
+  }
+
+  private unannouncedTasks(): VoiceTask[] {
+    return this.store.all().filter((t) => !t.announced && (t.status === "done" || t.status === "failed"));
+  }
+
+  private async waitUntilIdle(threadId: string): Promise<void> {
+    const deadline = Date.now() + BUSY_WAIT_MS;
+    while (this.sessions.getSession(threadId)?.isProcessing && Date.now() < deadline) await sleep(300);
+  }
+
+  private onSessionMessage(threadId: string, role: "user" | "assistant" | "system", content: string): void {
+    if (role === "user") {
+      this.lastText.delete(threadId);
+      if (threadId === this.store.voiceThreadId && this.pendingAsk) this.pendingAsk.started = true;
+      return;
+    }
+    if (role === "assistant") {
+      this.lastText.set(threadId, content);
+      return;
+    }
+    // role === "system": 한 턴이 끝났다
+    if (threadId === this.store.voiceThreadId) {
+      if (this.pendingAsk?.started) this.pendingAsk.resolve(this.lastText.get(threadId) ?? null);
+      return;
+    }
+    const task = this.store.findByThread(threadId);
+    if (task && task.status === "running") this.finishTask(task, "done");
+  }
+
+  // ───────────── 쉬는 동안 압축 ─────────────
+
+  private cancelIdleCompact(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = null;
+  }
+
+  private scheduleIdleCompact(thread: ThreadChannel): void {
+    this.cancelIdleCompact();
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      const session = this.sessions.getSession(thread.id);
+      if (!session || session.isProcessing) return;
+      if ((session.contextTokens ?? 0) < this.config.idle_compact_min_tokens) return;
+      console.log(`[voice] Idle compact (${session.contextTokens} tokens)`);
+      this.sessions.compactSession(thread.id, thread).catch((err) => console.error("[voice] Idle compact failed:", err));
+    }, this.config.idle_compact_after_ms);
+  }
+
+  // ───────────── 맡긴 작업 ─────────────
+
+  async dispatchTask(title: string, instructions: string): Promise<string> {
+    const task = this.store.add(title, instructions);
+    await this.pump();
+    const current = this.store.get(task.id)!;
+    return current.status === "queued"
+      ? `작업 #${task.id} 을 대기열에 넣었습니다 (동시에 ${this.config.max_running_tasks}개까지 돌림).`
+      : `작업 #${task.id} 을 시작했습니다 (스레드 ${current.threadId}).`;
+  }
+
+  listTasks(includeFinished: boolean): VoiceTask[] {
+    const tasks = [...this.store.all()].reverse();
+    const active = tasks.filter((t) => t.status === "queued" || t.status === "running");
+    if (!includeFinished) return active;
+    return [...active, ...tasks.filter((t) => t.status !== "queued" && t.status !== "running").slice(0, 10)];
+  }
+
+  getTask(id: number): VoiceTask | undefined {
+    return this.store.get(id);
+  }
+
+  async sendToTask(id: number, message: string): Promise<string> {
+    const task = this.store.get(id);
+    if (!task) return `작업 ${id} 를 찾지 못했습니다.`;
+    if (!task.threadId) {
+      this.store.update(id, { instructions: `${task.instructions}\n\n[추가 지시]\n${message}` });
+      return `작업 #${id} 은 아직 대기 중이라 지시에 덧붙였습니다.`;
+    }
+    this.store.update(id, { status: "running", announced: false, finishedAt: undefined });
+    return this.sendToThread(task.threadId, message);
+  }
+
+  async stopTask(id: number): Promise<string> {
+    const task = this.store.get(id);
+    if (!task) return `작업 ${id} 를 찾지 못했습니다.`;
+    if (task.threadId && task.status === "running") {
+      const thread = await this.fetchThread(task.threadId);
+      if (thread) await this.sessions.stopSession(task.threadId, thread);
+    }
+    this.store.update(id, { status: "stopped", finishedAt: Date.now(), announced: true });
+    await this.pump();
+    return `작업 #${id} 을 멈췄습니다.`;
+  }
+
+  private runningCount(): number {
+    return this.store.all().filter((t) => t.status === "running").length;
+  }
+
+  private async pump(): Promise<void> {
+    while (this.runningCount() < this.config.max_running_tasks) {
+      const next = this.store.all().find((t) => t.status === "queued");
+      if (!next) return;
+      this.store.update(next.id, { status: "running", startedAt: Date.now() });
+      try {
+        await this.startTask(next);
+      } catch (err) {
+        console.error(`[voice] Task #${next.id} failed to start:`, err);
+        this.finishTask(next, "failed", `시작하지 못했습니다: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
+  private async startTask(task: VoiceTask): Promise<void> {
+    const channel = await this.client.channels.fetch(this.config.dispatch_channel_id);
+    if (!channel || channel.type !== ChannelType.GuildText) throw new Error("dispatch channel 을 찾지 못했습니다");
+    const thread = await channel.threads.create({
+      name: `🎙️ ${task.title}`.slice(0, 95),
+      autoArchiveDuration: THREAD_ARCHIVE_MINUTES,
+      reason: `voice task #${task.id}`,
+    });
+    this.store.update(task.id, { threadId: thread.id });
+    await thread.send(`🎙️ 음성 비서가 맡긴 작업 #${task.id}\n>>> ${task.instructions.slice(0, 1800)}`).catch(() => {});
+    if (this.config.worker_model) {
+      await this.sessions.setModel(thread.id, this.config.worker_model, this.config.worker_model, thread);
+    }
+    const prompt = `${task.instructions}\n\n[보고 방식]\n음성 비서가 맡긴 작업이다. 끝나면 마지막 메시지에 결과를 3~5줄로 요약하라. 사용자 결정이나 승인이 필요하면 마지막 줄에 무엇을 결정해야 하는지 분명히 적고 멈춰라.`;
+    this.sessions
+      .sendMessage(thread.id, channel.id, this.projectPath, prompt, thread)
+      .catch((err) => console.error(`[voice] Task #${task.id} session error:`, err))
+      .finally(() => this.settleTask(task.id));
+  }
+
+  /** 결과 메시지 없이 끝난 경우(오류 등) 정리한다 */
+  private settleTask(id: number): void {
+    const task = this.store.get(id);
+    if (!task?.threadId || task.status !== "running") return;
+    if (this.sessions.getSession(task.threadId)?.isProcessing) return;
+    this.finishTask(task, "failed", this.lastText.get(task.threadId) ?? "오류로 멈췄습니다. 디스코드 스레드를 확인하세요.");
+  }
+
+  private finishTask(task: VoiceTask, status: "done" | "failed", note?: string): void {
+    const lastReply = note ?? (task.threadId ? this.lastText.get(task.threadId) : undefined) ?? task.lastReply;
+    this.store.update(task.id, { status, finishedAt: Date.now(), lastReply, announced: false });
+    this.pump().catch((err) => console.error("[voice] pump failed:", err));
+  }
+
+  private recoverAfterRestart(): void {
+    for (const task of this.store.all()) {
+      if (task.status === "running") this.store.update(task.id, { status: "failed", lastReply: RESTART_NOTE, announced: false, finishedAt: Date.now() });
+    }
+    this.pump().catch((err) => console.error("[voice] pump failed:", err));
+  }
+
+  // ───────────── 다른 스레드 ─────────────
+
+  async listThreads(): Promise<unknown> {
+    const rows = [...this.sessions.getAllSessions().values()]
+      .filter((s) => s.threadId !== this.store.voiceThreadId)
+      .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
+      .slice(0, 15);
+    return rows.map((s) => ({
+      thread_id: s.threadId,
+      name: (this.client.channels.cache.get(s.threadId) as ThreadChannel | undefined)?.name ?? "(이름 모름)",
+      working: s.isProcessing,
+      minutes_since_activity: Math.round((Date.now() - s.lastActivityAt) / 60_000),
+      voice_task_id: this.store.findByThread(s.threadId)?.id,
+    }));
+  }
+
+  async readThread(threadId: string, limit: number): Promise<string> {
+    const thread = await this.fetchThread(threadId);
+    if (!thread) return "스레드를 찾지 못했습니다.";
+    const messages = await thread.messages.fetch({ limit });
+    return [...messages.values()]
+      .reverse()
+      .map((m) => `${m.author.bot ? "Claude" : "사용자"}: ${m.content.slice(0, 600)}`)
+      .join("\n\n") || "메시지가 없습니다.";
+  }
+
+  async sendToThread(threadId: string, message: string): Promise<string> {
+    if (threadId === this.store.voiceThreadId) return "음성 비서 자신의 스레드에는 보낼 수 없습니다.";
+    const thread = await this.fetchThread(threadId);
+    if (!thread) return "스레드를 찾지 못했습니다.";
+    const projectPath = getConfig().channel_project_map[thread.parentId ?? ""];
+    if (!projectPath) return "Claude 가 연결된 채널의 스레드가 아닙니다.";
+    if (thread.archived) await thread.setArchived(false).catch(() => {});
+    await thread.send(`🎙️ (음성으로 전달) ${message.slice(0, 1800)}`).catch(() => {});
+    const busy = this.sessions.getSession(threadId)?.isProcessing;
+    this.sessions
+      .sendMessage(threadId, thread.parentId!, projectPath, message, thread)
+      .catch((err) => console.error(`[voice] send_to_thread ${threadId} failed:`, err));
+    return busy ? "작업 중이라 끝난 뒤 이어서 처리하도록 대기열에 넣었습니다." : "전달했습니다.";
+  }
+
+  // ───────────── 디스코드 ─────────────
+
+  private async fetchThread(threadId: string): Promise<ThreadChannel | null> {
+    const channel = await this.client.channels.fetch(threadId).catch(() => null);
+    return channel?.isThread() ? channel : null;
+  }
+
+  private async ensureVoiceThread(): Promise<ThreadChannel> {
+    const existing = this.store.voiceThreadId ? await this.fetchThread(this.store.voiceThreadId) : null;
+    if (existing) {
+      if (existing.archived) await existing.setArchived(false).catch(() => {});
+      return existing;
+    }
+    const channel = await this.client.channels.fetch(this.config.dispatch_channel_id);
+    if (!channel || channel.type !== ChannelType.GuildText) throw new Error("dispatch channel 을 찾지 못했습니다");
+    const thread = await channel.threads.create({
+      name: VOICE_THREAD_NAME,
+      autoArchiveDuration: THREAD_ARCHIVE_MINUTES,
+      reason: "voice assistant thread",
+    });
+    this.store.setVoiceThreadId(thread.id);
+    await thread.send("-# 아이패드 음성 비서 대화가 여기에 남습니다. 여기 직접 써도 같은 대화로 이어집니다.").catch(() => {});
+    this.registerProfile(thread.id); // 스레드가 지워져 새로 만들었으면 갈아끼운다
+    return thread;
+  }
+}

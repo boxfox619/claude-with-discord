@@ -1,0 +1,104 @@
+/**
+ * 음성 비서 세션에만 붙는 MCP 도구: 작업 맡기기·상태 보기·후속 지시.
+ */
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import type { VoiceManager } from "./voiceManager.js";
+import type { VoiceTask } from "./taskStore.js";
+
+const SUMMARY_CHARS = 400;
+const DETAIL_CHARS = 3000;
+
+function textResult(value: unknown) {
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  return { content: [{ type: "text" as const, text }] };
+}
+
+function minutesAgo(ts?: number): number | undefined {
+  return ts ? Math.round((Date.now() - ts) / 60_000) : undefined;
+}
+
+function describeTask(task: VoiceTask, chars: number) {
+  return {
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    minutes_since_created: minutesAgo(task.createdAt),
+    minutes_since_finished: minutesAgo(task.finishedAt),
+    last_reply: task.lastReply?.slice(0, chars),
+  };
+}
+
+export function createVoiceMcpServer(manager: VoiceManager): McpServer {
+  const server = new McpServer({ name: "voice", version: "1.0.0" });
+
+  server.tool(
+    "dispatch_task",
+    "Hand off a piece of work to a new Claude worker in its own Discord thread (#mac-pro-claude). Returns immediately. At most a few run at once; the rest wait in a queue.",
+    {
+      title: z.string().min(1).max(80).describe("Short Korean title for the thread, e.g. '블로그메이트 로그인 오류 확인'"),
+      instructions: z.string().min(1).max(8000).describe("Complete standalone brief for the worker"),
+    },
+    async ({ title, instructions }) => textResult(await manager.dispatchTask(title, instructions)),
+  );
+
+  server.tool(
+    "list_tasks",
+    "List tasks dispatched from voice, newest first.",
+    { include_finished: z.boolean().optional().describe("Include done/failed tasks (default true, last 10)") },
+    async ({ include_finished }) => {
+      const tasks = manager.listTasks(include_finished ?? true).map((t) => describeTask(t, SUMMARY_CHARS));
+      return textResult(tasks.length > 0 ? tasks : "맡긴 작업이 없습니다.");
+    },
+  );
+
+  server.tool(
+    "get_task",
+    "Full status and latest worker reply for one dispatched task.",
+    { id: z.number().int().describe("Task id") },
+    async ({ id }) => {
+      const task = manager.getTask(id);
+      return textResult(task ? describeTask(task, DETAIL_CHARS) : `작업 ${id} 를 찾지 못했습니다.`);
+    },
+  );
+
+  server.tool(
+    "send_to_task",
+    "Send a follow-up message or answer to a dispatched task's worker.",
+    { id: z.number().int(), message: z.string().min(1).max(8000) },
+    async ({ id, message }) => textResult(await manager.sendToTask(id, message)),
+  );
+
+  server.tool(
+    "stop_task",
+    "Stop a running or queued dispatched task.",
+    { id: z.number().int() },
+    async ({ id }) => textResult(await manager.stopTask(id)),
+  );
+
+  server.tool(
+    "list_threads",
+    "List Claude sessions in Discord that are active now (not only voice tasks): thread id, name, whether working.",
+    {},
+    async () => textResult(await manager.listThreads()),
+  );
+
+  server.tool(
+    "read_thread",
+    "Read the latest messages of any Discord thread.",
+    {
+      thread_id: z.string().regex(/^\d{17,20}$/),
+      limit: z.number().int().min(1).max(30).optional().describe("Default 8"),
+    },
+    async ({ thread_id, limit }) => textResult(await manager.readThread(thread_id, limit ?? 8)),
+  );
+
+  server.tool(
+    "send_to_thread",
+    "Send a message to the Claude session of any Discord thread in a mapped channel, as if the user typed it there.",
+    { thread_id: z.string().regex(/^\d{17,20}$/), message: z.string().min(1).max(8000) },
+    async ({ thread_id, message }) => textResult(await manager.sendToThread(thread_id, message)),
+  );
+
+  return server;
+}

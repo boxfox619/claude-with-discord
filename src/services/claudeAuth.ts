@@ -90,8 +90,11 @@ function readyTokens(): string[] {
 }
 
 /** 쓸 인증 수단. 쉬지 않는 키 → (전부 막혔으면) 구독 로그인 → (그것도 없으면) 가장 빨리 풀리는 키. */
-export function pickCredential(): Credential | null {
+export function pickCredential(preferSubscription = false): Credential | null {
   if (apiKeys.length === 0) return null;
+  // 음성 비서처럼 API 키 과금을 피하고 싶은 채널은 쓸 수 있는 구독 토큰을 먼저 쓴다
+  const preferredToken = preferSubscription ? readyTokens()[0] : undefined;
+  if (preferredToken) return { kind: "subscription", token: preferredToken };
   const ready = readyKeys()[0];
   if (ready) return { kind: "apiKey", key: ready };
   const readyToken = readyTokens()[0];
