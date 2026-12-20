@@ -30,7 +30,7 @@ import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } f
 import { createQuestionComponents, formatQuestionMessage, type Question } from "../discord/components/questionButtons.js";
 import { saveDiscordImage, formatPendingImagesList } from "../utils/imageSaver.js";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
-import { apiKeyCount, credentialEnv, isApiKeyProblem, isApiKeyProblemText, isAuthenticated, markApiKeyOk, markApiKeyResting, pickCredential, refreshToken, refreshBotToken, startLogin, type LoginSession } from "../services/claudeAuth.js";
+import { apiKeyCount, credentialEnv, credentialSecret, isApiKeyProblem, isApiKeyProblemText, isAuthenticated, markApiKeyOk, markApiKeyResting, pickCredential, refreshToken, refreshBotToken, startLogin, type LoginSession } from "../services/claudeAuth.js";
 
 // API 키 한도 문제로 다음 키로 넘어갈 때 같은 세션을 이어서 처리하게 하는 프롬프트
 const INTERRUPTED_NOTICE = "-# 봇이 다시 시작돼 진행 중이던 작업이 멈췄습니다. 메시지를 보내면 이 대화를 이어서 진행합니다.";
@@ -667,7 +667,7 @@ export class SessionManager {
     // 그 키를 쉬게 하고 다음 키로 같은 세션을 이어간다 (switchApiKey).
     // 쓸 수 있는 키가 없으면 이 기기에 로그인된 Claude Code 구독으로 실행한다.
     const credential = pickCredential();
-    const apiKey = credential?.kind === "apiKey" ? credential.key : null;
+    const apiKey = credentialSecret(credential);
     let keyProblem: { status?: number; detail: string } | null = null;
     const switchApiKey = async (): Promise<boolean> => {
       if (!apiKey || !keyProblem) return false;
@@ -677,8 +677,8 @@ export class SessionManager {
       if (!canSwitch || keyRetries >= apiKeyCount() || !current?.sessionId) return false;
       const next = pickCredential();
       await thread.send(next?.kind === "subscription"
-        ? `-# API 키 잔액이 없어 이 기기에 로그인된 Claude Code 구독으로 이어서 진행합니다.`
-        : `-# API 키 …${apiKey.slice(-6)} 한도 문제로 다른 키로 전환해 이어서 진행합니다.`).catch(() => {});
+        ? `-# 한도 문제로 Claude Code 구독으로 전환해 이어서 진행합니다.`
+        : `-# 인증 …${apiKey.slice(-6)} 한도 문제로 다른 인증으로 전환해 이어서 진행합니다.`).catch(() => {});
       current.isProcessing = false;
       current.query = null;
       handedOff = true;

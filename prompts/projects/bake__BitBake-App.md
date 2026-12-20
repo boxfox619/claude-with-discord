@@ -34,3 +34,6 @@ Maintain and improve this mobile rewards app. Focus on:
 3. Gamification mechanics
 4. Web3/wallet features
 5. Cross-platform (iOS/Android) compatibility
+
+## Change ledger (mandatory)
+Whenever your work changes what LIVE users experience or what gets logged (deploy/release to a live branch, reward or policy values, flags, admin settings, pushes, ads, incidents, event/logging changes), record it with the `bake-changelog` skill before reporting the task as done. Alpha-only work is not recorded. Before any Bake data analysis, read the ledger for that period first (`/Volumes/T7/projects/bake-new/bake-changelog`).
