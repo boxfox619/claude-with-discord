@@ -4,7 +4,8 @@
  *   ?format=mp3 (기본) → audio/mpeg, 답 글자는 X-Reply-Text 헤더(URL 인코딩)
  *   ?format=json       → {"reply", "timedOut", "elapsedMs", "contextTokens"}
  * GET /voice/board       아이패드 작업 현황판 화면(빈 껍데기, 열쇠는 ?k= 로 한 번 받아 기기에 저장)
- * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>, 읽기 전용. boardKey() 참고)
+ * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>. boardKey() 참고)
+ * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <현황판 열쇠>, 형식은 /voice/ask 와 같다)
  */
 import express from "express";
 import type { Server } from "http";
@@ -44,7 +45,7 @@ export function startVoiceHttp(manager: VoiceManager, options: { host?: string; 
     res.type("html").send(WORK_BOARD_HTML);
   });
 
-  // 현황판 데이터는 읽기 전용 열쇠로만 연다. 주소창(?k=)에 남는 열쇠라 음성 열쇠와 나눈다
+  // 현황판 열쇠: 아이패드 홈 화면 앱 주소(?k=)에 들어가는 열쇠라 음성 열쇠(단축어용)와 나눈다
   const readKey = boardKey(token);
   app.get("/voice/board.json", (req, res) => {
     if (!isValidToken(req.header("authorization"), readKey)) {
@@ -60,14 +61,7 @@ export function startVoiceHttp(manager: VoiceManager, options: { host?: string; 
     res.json(board);
   });
 
-  // 본문을 읽기 전에 토큰부터 본다
-  app.use((req, res, next) => {
-    if (isValidToken(req.header("authorization"), token)) return next();
-    res.status(401).json({ error: "unauthorized" });
-  });
-  app.use(express.json({ limit: "20kb" }));
-
-  app.post("/voice/ask", async (req, res) => {
+  async function answer(req: express.Request, res: express.Response): Promise<void> {
     const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
     if (!text || text.length > MAX_TEXT_CHARS) {
       res.status(400).json({ error: "text 가 비었거나 너무 깁니다" });
@@ -91,7 +85,27 @@ export function startVoiceHttp(manager: VoiceManager, options: { host?: string; 
       console.error("[voice] ask failed:", err);
       res.status(500).json({ error: "처리하지 못했습니다" });
     }
+  }
+
+  // 현황판 화면의 늘 듣기. 아이패드에 저장된 현황판 열쇠로 말을 보낸다 (본문을 읽기 전에 열쇠부터 본다)
+  app.post(
+    "/voice/board/ask",
+    (req, res, next) => {
+      if (isValidToken(req.header("authorization"), readKey)) return next();
+      res.status(401).json({ error: "unauthorized" });
+    },
+    express.json({ limit: "20kb" }),
+    answer,
+  );
+
+  // 본문을 읽기 전에 토큰부터 본다
+  app.use((req, res, next) => {
+    if (isValidToken(req.header("authorization"), token)) return next();
+    res.status(401).json({ error: "unauthorized" });
   });
+  app.use(express.json({ limit: "20kb" }));
+
+  app.post("/voice/ask", answer);
 
   // 잘못된 JSON 등 — 내부 경로가 담긴 기본 오류 화면 대신 짧게 답한다
   app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
