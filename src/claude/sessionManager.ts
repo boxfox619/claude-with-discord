@@ -26,6 +26,7 @@ import { formatAssistantMessage, formatResultMessage, generateThreadTitle } from
 import { splitMessage, truncateMessage } from "../discord/utils/messageSplitter.js";
 import { createEndSessionButton } from "../discord/components/endSessionButton.js";
 import { getMessageStore, type StoredThreadSession } from "../db/messageStore.js";
+import { claimAutoResume, RESTART_CONTINUE_PROMPT, RESUMING_NOTICE, RESUME_STAGGER_MS } from "./autoResume.js";
 import { createModeSelect, getModeDescription } from "../discord/components/modeButtons.js";
 import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } from "../discord/components/permissionButtons.js";
 import { createQuestionComponents, formatQuestionMessage, type Question } from "../discord/components/questionButtons.js";
@@ -243,6 +244,8 @@ export class SessionManager {
 
   private markSessionIdle(session: SessionInfo): void {
     if (!isMainSession(session)) return;
+    // 종료 중에 끊긴 작업은 작업 중 표시를 남겨 두어 재시작 뒤 이어서 진행한다
+    if (this.isShuttingDown) return;
     try {
       getMessageStore().setThreadSessionProcessing(session.threadId, false);
     } catch (err) {
@@ -259,10 +262,11 @@ export class SessionManager {
   }
 
   /**
-   * 기동 직후: 작업 중에 봇이 죽은 스레드에 중단 안내를 남긴다.
-   * (정상 종료 때는 gracefulShutdown 이 이미 안내하고 표시를 지운다)
+   * 기동 직후: 작업 중에 봇이 꺼진 스레드를 자동으로 이어서 진행한다.
+   * 짧은 시간에 같은 스레드가 거듭 끊기면(재시작 반복) 안내만 남기고 멈춘다.
+   * 음성 비서 스레드는 기다리던 요청이 사라졌으므로 표시만 지운다.
    */
-  async notifyInterruptedSessions(): Promise<void> {
+  async resumeInterruptedSessions(): Promise<void> {
     if (!this.client) return;
     let threadIds: string[] = [];
     try {
@@ -271,17 +275,39 @@ export class SessionManager {
       console.error("[SessionManager] Failed to list interrupted sessions:", err);
       return;
     }
+    let resumed = 0;
     for (const threadId of threadIds) {
-      getMessageStore().setThreadSessionProcessing(threadId, false);
-    }
-    for (const threadId of threadIds) {
-      const channel = await this.client.channels.fetch(threadId).catch(() => null);
-      if (!channel || !("send" in channel)) continue;
-      await (channel as ThreadChannel).send(INTERRUPTED_NOTICE).catch(() => {});
+      if (await this.resumeInterruptedSession(threadId, (resumed + 1) * RESUME_STAGGER_MS)) resumed++;
     }
     if (threadIds.length > 0) {
-      console.log(`[SessionManager] Notified ${threadIds.length} interrupted session(s)`);
+      console.log(`[SessionManager] Interrupted sessions: ${threadIds.length}, auto-resumed: ${resumed}`);
     }
+  }
+
+  private async resumeInterruptedSession(threadId: string, delayMs: number): Promise<boolean> {
+    const stored = getMessageStore().getThreadSession(threadId);
+    const channel = await this.client!.channels.fetch(threadId).catch(() => null);
+    const thread = channel && "send" in channel ? (channel as ThreadChannel) : null;
+    if (!stored || !thread || this.isVoiceThread(threadId) || !claimAutoResume(threadId)) {
+      getMessageStore().setThreadSessionProcessing(threadId, false);
+      if (thread && !this.isVoiceThread(threadId)) await thread.send(INTERRUPTED_NOTICE).catch(() => {});
+      return false;
+    }
+    setTimeout(() => {
+      // 음성 비서가 늦게 준비돼 위에서 못 걸렀을 수 있다
+      if (this.isVoiceThread(threadId)) {
+        getMessageStore().setThreadSessionProcessing(threadId, false);
+        return;
+      }
+      thread.send(RESUMING_NOTICE).catch(() => {});
+      this.sendMessage(threadId, stored.channelId, stored.projectPath, RESTART_CONTINUE_PROMPT, thread)
+        .catch((err) => console.error(`[SessionManager] Auto-resume failed for ${threadId}:`, err))
+        .finally(() => {
+          // 이어가지 못하고 끝났으면(동시 세션 한도 등) 작업 중 표시가 남지 않게 한다
+          if (!this.sessions.get(threadId)?.isProcessing) getMessageStore().setThreadSessionProcessing(threadId, false);
+        });
+    }, delayMs);
+    return true;
   }
 
   getSession(threadId: string): SessionInfo | undefined {
@@ -1600,31 +1626,19 @@ export class SessionManager {
   }
 
   /**
-   * 봇 종료: 세션 기록은 DB 에 남겨 재시작 뒤 같은 스레드에서 이어가게 한다.
-   * 작업 중이던 스레드에만 중단 안내를 남긴다 (요약·보관 처리는 하지 않는다).
+   * 봇 종료: 세션 기록과 작업 중 표시를 DB 에 남겨, 재시작 뒤 같은 스레드에서 자동으로 이어가게 한다.
    */
   async gracefulShutdown(): Promise<void> {
     clearInterval(this.cleanupInterval);
     this.isShuttingDown = true;
 
     const interrupted = Array.from(this.sessions.values())
-      .filter((session) => session.isProcessing && isMainSession(session));
+      .filter((session) => session.isProcessing && isMainSession(session)).length;
     for (const session of this.sessions.values()) {
       session.abortController.abort();
     }
-    console.log(`Shutting down with ${this.sessions.size} session(s), ${interrupted.length} interrupted`);
-
-    if (this.client) {
-      await Promise.allSettled(interrupted.map((session) => this.notifyInterrupted(session)));
-    }
+    console.log(`Shutting down with ${this.sessions.size} session(s), ${interrupted} interrupted (resume on restart)`);
     this.sessions.clear();
-  }
-
-  private async notifyInterrupted(session: SessionInfo): Promise<void> {
-    this.markSessionIdle(session);
-    const channel = await this.client!.channels.fetch(session.threadId).catch(() => null);
-    if (!channel || !("send" in channel)) return;
-    await (channel as ThreadChannel).send(INTERRUPTED_NOTICE).catch(() => {});
   }
 
   destroy(): void {
