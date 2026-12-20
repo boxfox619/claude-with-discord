@@ -26,7 +26,7 @@ import { formatAssistantMessage, formatResultMessage, generateThreadTitle } from
 import { splitMessage, truncateMessage } from "../discord/utils/messageSplitter.js";
 import { createEndSessionButton } from "../discord/components/endSessionButton.js";
 import { getMessageStore, type StoredThreadSession } from "../db/messageStore.js";
-import { claimAutoResume, RESTART_CONTINUE_PROMPT, RESUMING_NOTICE, RESUME_STAGGER_MS } from "./autoResume.js";
+import { claimAutoResume, RESTART_CONTINUE_PROMPT, RESUMING_NOTICE, RESUME_STAGGER_MS, VOICE_READY_WAIT_MS, sleep } from "./autoResume.js";
 import { createModeSelect, getModeDescription } from "../discord/components/modeButtons.js";
 import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } from "../discord/components/permissionButtons.js";
 import { createQuestionComponents, formatQuestionMessage, type Question } from "../discord/components/questionButtons.js";
@@ -100,8 +100,13 @@ export class SessionManager {
   private messageCallbacks: MessageCallback[] = [];
   private voiceProfile: VoiceProfile | null = null;
 
+  private resolveVoiceReady: () => void = () => {};
+  /** 음성 비서가 자기 스레드를 등록하면 풀린다 (재개 때 음성 스레드를 가려내려고 기다린다) */
+  private voiceReady = new Promise<void>((resolve) => { this.resolveVoiceReady = resolve; });
+
   setVoiceProfile(profile: VoiceProfile | null): void {
     this.voiceProfile = profile;
+    this.resolveVoiceReady();
   }
 
   private isVoiceThread(threadId: string | undefined): boolean {
@@ -242,10 +247,10 @@ export class SessionManager {
     }
   }
 
-  private markSessionIdle(session: SessionInfo): void {
+  private markSessionIdle(session: SessionInfo, evenWhenShuttingDown = false): void {
     if (!isMainSession(session)) return;
     // 종료 중에 끊긴 작업은 작업 중 표시를 남겨 두어 재시작 뒤 이어서 진행한다
-    if (this.isShuttingDown) return;
+    if (this.isShuttingDown && !evenWhenShuttingDown) return;
     try {
       getMessageStore().setThreadSessionProcessing(session.threadId, false);
     } catch (err) {
@@ -275,26 +280,31 @@ export class SessionManager {
       console.error("[SessionManager] Failed to list interrupted sessions:", err);
       return;
     }
+    if (getConfig().voice?.enabled) await Promise.race([this.voiceReady, sleep(VOICE_READY_WAIT_MS)]);
     let resumed = 0;
     for (const threadId of threadIds) {
-      if (await this.resumeInterruptedSession(threadId, (resumed + 1) * RESUME_STAGGER_MS)) resumed++;
+      const hasRoom = this.sessions.size + resumed < this.config.max_concurrent_sessions;
+      if (await this.resumeInterruptedSession(threadId, (resumed + 1) * RESUME_STAGGER_MS, hasRoom)) resumed++;
     }
     if (threadIds.length > 0) {
       console.log(`[SessionManager] Interrupted sessions: ${threadIds.length}, auto-resumed: ${resumed}`);
     }
   }
 
-  private async resumeInterruptedSession(threadId: string, delayMs: number): Promise<boolean> {
+  private async resumeInterruptedSession(threadId: string, delayMs: number, hasRoom: boolean): Promise<boolean> {
     const stored = getMessageStore().getThreadSession(threadId);
     const channel = await this.client!.channels.fetch(threadId).catch(() => null);
     const thread = channel && "send" in channel ? (channel as ThreadChannel) : null;
-    if (!stored || !thread || this.isVoiceThread(threadId) || !claimAutoResume(threadId)) {
+    if (!stored || !thread || !hasRoom || this.isVoiceThread(threadId) || !claimAutoResume(threadId)) {
       getMessageStore().setThreadSessionProcessing(threadId, false);
       if (thread && !this.isVoiceThread(threadId)) await thread.send(INTERRUPTED_NOTICE).catch(() => {});
       return false;
     }
     setTimeout(() => {
-      // 음성 비서가 늦게 준비돼 위에서 못 걸렀을 수 있다
+      if (this.isShuttingDown) return;
+      // 기다리는 사이 사용자가 세션을 닫았거나(기록 삭제) 멈췄거나 새 메시지를 보냈으면 이어가지 않는다
+      const current = getMessageStore().getThreadSession(threadId);
+      if (!current?.isProcessing || this.sessions.has(threadId)) return;
       if (this.isVoiceThread(threadId)) {
         getMessageStore().setThreadSessionProcessing(threadId, false);
         return;
@@ -303,7 +313,8 @@ export class SessionManager {
       this.sendMessage(threadId, stored.channelId, stored.projectPath, RESTART_CONTINUE_PROMPT, thread)
         .catch((err) => console.error(`[SessionManager] Auto-resume failed for ${threadId}:`, err))
         .finally(() => {
-          // 이어가지 못하고 끝났으면(동시 세션 한도 등) 작업 중 표시가 남지 않게 한다
+          // 이어가지 못하고 끝났으면(로그인 필요 등) 작업 중 표시가 남지 않게 한다
+          if (this.isShuttingDown) return;
           if (!this.sessions.get(threadId)?.isProcessing) getMessageStore().setThreadSessionProcessing(threadId, false);
         });
     }, delayMs);
@@ -614,7 +625,7 @@ export class SessionManager {
     } finally {
       session.isProcessing = false;
       session.lastTurnEndedAt = Date.now();
-      this.markSessionIdle(session); // runCompact 가 저장한 작업 중 표시를 지운다
+      this.markSessionIdle(session, true); // runCompact 가 저장한 작업 중 표시를 지운다 (압축은 이어갈 작업이 아니다)
       if (session.messageQueue.length > 0) this.processNextQueuedMessage(threadId, thread);
     }
   }

@@ -12,6 +12,8 @@ const GUARD_WINDOW_MS = 30 * 60 * 1000;
 const GUARD_MAX_RESUMES = 2;
 /** 여러 스레드를 한꺼번에 깨우지 않도록 띄우는 간격 */
 export const RESUME_STAGGER_MS = 3000;
+/** 음성 비서가 자기 스레드를 등록할 때까지 기다리는 최대 시간 */
+export const VOICE_READY_WAIT_MS = 20_000;
 
 const guardPath = () => join(process.cwd(), "data", "auto-resume.json");
 
@@ -47,3 +49,5 @@ export function claimAutoResume(threadId: string, now = Date.now()): boolean {
   }
   return allowed;
 }
+
+export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
