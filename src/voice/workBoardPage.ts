@@ -24,7 +24,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     display: flex; flex-direction: column;
   }
   header { display: flex; align-items: baseline; gap: 28px; padding-bottom: 22px; border-bottom: 1px solid var(--line); }
-  h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin-right: auto; }
+  h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
   .count { display: flex; align-items: baseline; gap: 8px; color: var(--sub); font-size: 15px; }
   .count b { font-size: 30px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
   .count.red b { color: var(--red); } .count.amber b { color: var(--amber); }
@@ -55,12 +55,16 @@ export const WORK_BOARD_HTML = `<!doctype html>
   .decision .line { color: #ffb3ae; }
   .at { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; padding-top: 3px; }
   .empty { color: var(--dim); font-size: 14px; padding: 14px 0; }
+  #talk { align-self: center; margin-right: auto; margin-left: -12px; padding: 9px 20px; border-radius: 999px; background: #1f3b63; color: #cfe3ff; font-size: 16px; font-weight: 600; text-decoration: none; }
+  #talk:active { background: #2a4d80; }
   #err { display: none; color: var(--amber); font-size: 14px; padding-top: 16px; }
 </style>
 </head>
 <body>
 <header>
   <h1>작업 현황</h1>
+  <!-- 시리를 부르지 않고 음성 비서 단축어(「클로드」)를 바로 연다 -->
+  <a id="talk" href="shortcuts://run-shortcut?name=%ED%81%B4%EB%A1%9C%EB%93%9C">🎙 말하기</a>
   <div class="count" id="c-decision"><b>0</b>결정 필요</div>
   <div class="count" id="c-stop"><b>0</b>중단</div>
   <div class="count" id="c-run"><b>0</b>진행 중</div>
