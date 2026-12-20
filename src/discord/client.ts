@@ -32,9 +32,9 @@ export function createDiscordClient(_config?: AppConfig): { client: Client; sess
       await sendButtonToChannelWithUsage(client, channelId, sessionManager);
     }
 
-    // 작업 중에 봇이 죽었던 스레드에 중단 안내
-    sessionManager.notifyInterruptedSessions().catch((err) => {
-      console.error("Failed to notify interrupted sessions:", err);
+    // 작업 중에 봇이 꺼졌던 스레드를 자동으로 이어서 진행
+    sessionManager.resumeInterruptedSessions().catch((err) => {
+      console.error("Failed to resume interrupted sessions:", err);
     });
 
     // Start usage updater for the special channel

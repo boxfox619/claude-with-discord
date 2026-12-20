@@ -8,6 +8,7 @@ import { getConfig } from "../config.js";
 import type { SessionManager } from "../claude/sessionManager.js";
 import type { VoiceConfig } from "../types.js";
 import { VoiceTaskStore, type VoiceTask } from "./taskStore.js";
+import { getMessageStore } from "../db/messageStore.js";
 import { createVoiceMcpServer } from "./voiceTools.js";
 import { VOICE_SYSTEM_PROMPT } from "./voicePrompt.js";
 
@@ -27,6 +28,8 @@ const MAX_INPUT_CHARS = 2000;
 const BUSY_REPLY = "앞 일을 아직 정리하고 있어요. 잠시 뒤에 다시 말해 주세요.";
 const TIMEOUT_REPLY = "생각이 길어지고 있어요. 끝나면 디스코드 음성 비서 스레드에 남겨 둘게요.";
 const RESTART_NOTE = "봇이 다시 시작돼 멈췄습니다. 이어서 하려면 후속 지시를 보내세요.";
+/** 재시작 뒤 이어가는 작업이 결과 없이 끝났는지 확인하는 간격 */
+const RESUME_WATCH_MS = 30_000;
 
 export interface VoiceReply {
   reply: string;
@@ -300,11 +303,42 @@ export class VoiceManager {
     this.pump().catch((err) => console.error("[voice] pump failed:", err));
   }
 
+  /**
+   * 재시작 전에 돌던 작업: 세션 관리자가 자동으로 이어가는 스레드는 그대로 두고 끝날 때까지 지켜본다.
+   * 이어가지 못하는 작업만 실패로 남긴다.
+   */
   private recoverAfterRestart(): void {
+    const resuming: number[] = [];
     for (const task of this.store.all()) {
-      if (task.status === "running") this.store.update(task.id, { status: "failed", lastReply: RESTART_NOTE, announced: false, finishedAt: Date.now() });
+      if (task.status !== "running") continue;
+      if (task.threadId && this.isMarkedProcessing(task.threadId)) resuming.push(task.id);
+      else this.store.update(task.id, { status: "failed", lastReply: RESTART_NOTE, announced: false, finishedAt: Date.now() });
     }
+    if (resuming.length > 0) this.watchResumedTasks(resuming);
     this.pump().catch((err) => console.error("[voice] pump failed:", err));
+  }
+
+  private isMarkedProcessing(threadId: string): boolean {
+    try {
+      return Boolean(getMessageStore().getThreadSession(threadId)?.isProcessing);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 이어가던 작업이 결과 없이 끝나면(오류·재개 포기) 정리한다. 결과가 나오면 onSessionMessage 가 끝낸다 */
+  private watchResumedTasks(ids: number[]): void {
+    let pending = ids;
+    const timer = setInterval(() => {
+      pending = pending.filter((id) => {
+        const task = this.store.get(id);
+        if (!task?.threadId || task.status !== "running") return false;
+        if (this.isMarkedProcessing(task.threadId) || this.sessions.getSession(task.threadId)?.isProcessing) return true;
+        this.settleTask(id);
+        return false;
+      });
+      if (pending.length === 0) clearInterval(timer);
+    }, RESUME_WATCH_MS);
   }
 
   // ───────────── 다른 스레드 ─────────────
