@@ -26,3 +26,6 @@ Maintain and improve this rewards app platform. Focus on:
 4. Push notification service operations
 5. Admin dashboard and operations tools
 6. Blockchain integration for Web3 rewards features
+
+## Change ledger (mandatory)
+Whenever your work changes what LIVE users experience or what gets logged (deploy/release to a live branch, reward or policy values, flags, admin settings, pushes, ads, incidents, event/logging changes), record it with the `bake-changelog` skill before reporting the task as done. Alpha-only work is not recorded. Before any Bake data analysis, read the ledger for that period first (`/Volumes/T7/projects/bake-new/bake-changelog`).

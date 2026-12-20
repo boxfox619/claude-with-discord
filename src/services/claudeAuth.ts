@@ -38,8 +38,9 @@ const CREDENTIALS_PATH = join(CLAUDE_DIR, ".credentials.json");
 const KEY_REST_MS = 60 * 60_000;
 const RATE_LIMIT_REST_MS = 15 * 60_000;
 const KEY_ERRORS = new Set(["authentication_failed", "billing_error", "rate_limit"]);
-const QUOTA_TEXT = /credit balance|billing|usage limit|spend limit|quota|regain access|rate limit/i;
+const QUOTA_TEXT = /credit balance|billing|usage limit|spend limit|quota|regain access|rate limit|hit your (weekly |daily |5-hour )?limit/i;
 let apiKeys: string[] = [];
+let subTokens: string[] = [];
 const keyRestUntil = new Map<string, number>();
 
 /** .env 에서 키 목록을 읽는다. 첫 키를 ANTHROPIC_API_KEY 로도 둬서 기존 동작(isAuthenticated 등)을 유지한다. */
@@ -48,11 +49,23 @@ export function loadApiKeys(): string[] {
   apiKeys = [...new Set(raw.split(/[\s,]+/).map((k) => k.trim().replace(/^["']|["']$/g, "")).filter(Boolean))];
   delete process.env.ANTHROPIC_API_KEYS;
   if (apiKeys.length > 0) process.env.ANTHROPIC_API_KEY = apiKeys[0];
+  // 구독 토큰(`claude setup-token`)은 CLAUDE_SUBSCRIPTION_TOKENS=토큰1,토큰2 (앞이 우선). 예전 이름 CLAUDE_SUBSCRIPTION_TOKEN 도 읽는다.
+  const rawTokens = `${process.env.CLAUDE_SUBSCRIPTION_TOKENS ?? ""},${process.env.CLAUDE_SUBSCRIPTION_TOKEN ?? ""}`;
+  subTokens = [...new Set(rawTokens.split(/[\s,]+/).map((k) => k.trim().replace(/^["']|["']$/g, "")).filter(Boolean))];
+  delete process.env.CLAUDE_SUBSCRIPTION_TOKENS;
+  delete process.env.CLAUDE_SUBSCRIPTION_TOKEN;
   return apiKeys;
 }
 
+/** 이어서 처리를 넘길 수 있는 인증 수단의 수(API 키 + 구독 토큰). 이 기기의 구독 로그인은 따로 한 번 더 센다. */
 export function apiKeyCount(): number {
-  return apiKeys.length;
+  return apiKeys.length + subTokens.length;
+}
+
+/** 쉬게 하거나 정상으로 되돌릴 때 쓰는 값. API 키는 키, 구독 토큰은 토큰이다. 이 기기의 구독 로그인은 없다. */
+export function credentialSecret(c: Credential | null): string | null {
+  if (!c) return null;
+  return c.kind === "apiKey" ? c.key : c.token ?? null;
 }
 
 // ---------- 키를 다 쓰면 이 기기에 로그인된 Claude Code 구독으로 (2026-10-26) ----------
@@ -60,7 +73,7 @@ export function apiKeyCount(): number {
 // 쓰고 갱신도 직접 한다 — 터미널에서 여는 Claude Code 세션 하나가 더 붙는 것과 같다.
 // 쉬는 키는 시간이 지나도 바로 쓰지 않는다. 1토큰 요청으로 잔액을 확인하고 통과해야 다시 쓴다
 // (안 그러면 충전 안 된 키로 대화를 시작했다가 실패하고 전환하는 일이 한 시간마다 생긴다).
-export type Credential = { kind: "apiKey"; key: string } | { kind: "subscription" };
+export type Credential = { kind: "apiKey"; key: string } | { kind: "subscription"; token?: string };
 
 const PROBE_MODEL = "claude-haiku-4-5";
 const MONITOR_INTERVAL_MS = 10 * 60_000;
@@ -72,19 +85,30 @@ function readyKeys(): string[] {
   return apiKeys.filter((k) => !keyRestUntil.has(k));
 }
 
+function readyTokens(): string[] {
+  return subTokens.filter((t) => !keyRestUntil.has(t));
+}
+
 /** 쓸 인증 수단. 쉬지 않는 키 → (전부 막혔으면) 구독 로그인 → (그것도 없으면) 가장 빨리 풀리는 키. */
 export function pickCredential(): Credential | null {
   if (apiKeys.length === 0) return null;
   const ready = readyKeys()[0];
   if (ready) return { kind: "apiKey", key: ready };
-  if (subscriptionReady) return { kind: "subscription" };
-  return { kind: "apiKey", key: [...apiKeys].sort((a, b) => keyRestUntil.get(a)! - keyRestUntil.get(b)!)[0] };
+  const readyToken = readyTokens()[0];
+  if (readyToken) return { kind: "subscription", token: readyToken };
+  if (subTokens.length === 0 && subscriptionReady) return { kind: "subscription" };
+  const all: Credential[] = [
+    ...apiKeys.map((key) => ({ kind: "apiKey", key }) as Credential),
+    ...subTokens.map((token) => ({ kind: "subscription", token }) as Credential),
+  ];
+  return all.sort((a, b) => (keyRestUntil.get(credentialSecret(a)!) ?? 0) - (keyRestUntil.get(credentialSecret(b)!) ?? 0))[0];
 }
 
 export function apiKeyEnv(key: string): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env, ANTHROPIC_API_KEY: key };
   delete env.CLAUDE_CODE_OAUTH_TOKEN;
   delete env.CLAUDE_SUBSCRIPTION_TOKEN;
+  delete env.CLAUDE_SUBSCRIPTION_TOKENS;
   return env;
 }
 
@@ -93,22 +117,22 @@ export function apiKeyEnv(key: string): Record<string, string | undefined> {
  * .env 에 CLAUDE_SUBSCRIPTION_TOKEN(`claude setup-token` 으로 받은 장수명 구독 토큰)이 있으면 그걸 쓴다.
  * pm2 데몬이 GUI 세션 밖(SSH 등)에서 떠 있으면 키체인에 든 로그인을 못 읽어서, 그런 기기는 이 토큰이 필요하다.
  */
-function subscriptionEnv(): Record<string, string | undefined> {
+function subscriptionEnv(token?: string): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
-  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_API_KEYS", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SUBSCRIPTION_TOKEN"]) delete env[k];
-  const token = process.env.CLAUDE_SUBSCRIPTION_TOKEN?.trim();
+  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_API_KEYS", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_SUBSCRIPTION_TOKEN", "CLAUDE_SUBSCRIPTION_TOKENS"]) delete env[k];
   if (token) env.CLAUDE_CODE_OAUTH_TOKEN = token;
   return env;
 }
 
 export function credentialEnv(c: Credential | null): Record<string, string | undefined> | undefined {
   if (!c) return undefined;
-  return c.kind === "apiKey" ? apiKeyEnv(c.key) : subscriptionEnv();
+  return c.kind === "apiKey" ? apiKeyEnv(c.key) : subscriptionEnv(c.token);
 }
 
 export function credentialLabel(c: Credential | null): string {
   if (!c) return "none";
-  return c.kind === "apiKey" ? `API key …${c.key.slice(-6)}` : "Claude Code subscription login";
+  if (c.kind === "apiKey") return `API key …${c.key.slice(-6)}`;
+  return c.token ? `subscription token …${c.token.slice(-6)}` : "Claude Code subscription login";
 }
 
 /** 키 하나를 1토큰 요청으로 확인한다. 비용은 사실상 0. */
@@ -133,7 +157,7 @@ export async function probeApiKey(key: string): Promise<"ok" | "depleted" | "rat
 /** CLI 가 이 기기에서 구독(claude.ai)으로 로그인돼 있는가. 키 env 를 뺀 채로 `claude auth status` 를 본다. */
 export async function checkSubscriptionLogin(): Promise<boolean> {
   const bin = process.env.CLAUDE_CODE_PATH;
-  if (!bin) {
+  if (!bin || subTokens.length > 0) {
     subscriptionReady = false;
     return false;
   }
@@ -144,7 +168,7 @@ export async function checkSubscriptionLogin(): Promise<boolean> {
   let ok = false;
   try {
     const s = JSON.parse(out);
-    const usingToken = !!process.env.CLAUDE_SUBSCRIPTION_TOKEN?.trim();
+    const usingToken = false;
     ok = s.loggedIn === true && (usingToken ? s.authMethod === "oauth_token" : s.authMethod === "claude.ai");
     if (ok !== subscriptionReady || !subscriptionChecked) console.log(`[auth] Subscription login ${ok ? `available (${usingToken ? "CLAUDE_SUBSCRIPTION_TOKEN" : `${s.email ?? "?"}, ${s.subscriptionType ?? "?"}`})` : `NOT available (authMethod=${s.authMethod}${usingToken ? "" : " — set CLAUDE_SUBSCRIPTION_TOKEN from \`claude setup-token\` if the CLI login lives in a keychain this process can't read"})`}`);
   } catch {
@@ -158,6 +182,27 @@ export async function checkSubscriptionLogin(): Promise<boolean> {
   subscriptionReady = ok;
   subscriptionChecked = true;
   return ok;
+}
+
+/** 구독 토큰 하나를 확인한다. 작은 모델로 한 번 호출해 한도 문구가 나오는지 본다. */
+export async function probeSubscriptionToken(token: string): Promise<"ok" | "limited" | "unknown"> {
+  const bin = process.env.CLAUDE_CODE_PATH;
+  if (!bin) return "unknown";
+  const { execFile } = await import("node:child_process");
+  const { code, out } = await new Promise<{ code: number; out: string }>((resolveOut) => {
+    execFile(bin, ["-p", "한 글자만 답해: .", "--model", PROBE_MODEL], { env: subscriptionEnv(token) as NodeJS.ProcessEnv, timeout: 90_000 }, (err, stdout, stderr) => {
+      resolveOut({ code: err ? 1 : 0, out: `${stdout ?? ""}\n${stderr ?? ""}` });
+    });
+  });
+  if (QUOTA_TEXT.test(out) || /Invalid (bearer )?token|authentication_error|OAuth token (has )?expired/i.test(out)) return "limited";
+  return code === 0 && out.trim() ? "ok" : "unknown";
+}
+
+async function probeTokenAndRest(token: string): Promise<void> {
+  const r = await probeSubscriptionToken(token);
+  if (r === "ok") markApiKeyOk(token);
+  else if (r === "limited") keyRestUntil.set(token, Date.now() + KEY_REST_MS);
+  else if (keyRestUntil.has(token)) keyRestUntil.set(token, Date.now() + RATE_LIMIT_REST_MS);
 }
 
 async function probeAndRest(key: string): Promise<void> {
@@ -177,16 +222,16 @@ async function probeAndRest(key: string): Promise<void> {
 
 /** 시작 시 전체 키·구독 로그인 확인, 이후 10분마다 쉬는 시간이 끝난 키만 다시 확인. */
 export async function startApiKeyMonitor(): Promise<void> {
-  if (monitorTimer || apiKeys.length === 0) return;
-  await Promise.all([checkSubscriptionLogin(), ...apiKeys.map((k) => probeAndRest(k))]);
-  const usable = readyKeys().length;
-  console.log(`[auth] Key check: ${usable}/${apiKeys.length} key(s) usable — now using ${credentialLabel(pickCredential())}`);
+  if (monitorTimer || apiKeys.length + subTokens.length === 0) return;
+  await Promise.all([checkSubscriptionLogin(), ...apiKeys.map((k) => probeAndRest(k)), ...subTokens.map((t) => probeTokenAndRest(t))]);
+  console.log(`[auth] Key check: ${readyKeys().length}/${apiKeys.length} key(s), ${readyTokens().length}/${subTokens.length} subscription token(s) usable — now using ${credentialLabel(pickCredential())}`);
   monitorTimer = setInterval(async () => {
     const now = Date.now();
     const due = apiKeys.filter((k) => (keyRestUntil.get(k) ?? Infinity) <= now);
-    if (due.length === 0 && readyKeys().length > 0) return;
+    const dueTokens = subTokens.filter((t) => (keyRestUntil.get(t) ?? Infinity) <= now);
+    if (due.length === 0 && dueTokens.length === 0 && (readyKeys().length > 0 || readyTokens().length > 0)) return;
     const before = credentialLabel(pickCredential());
-    await Promise.all([checkSubscriptionLogin(), ...due.map((k) => probeAndRest(k))]);
+    await Promise.all([checkSubscriptionLogin(), ...due.map((k) => probeAndRest(k)), ...dueTokens.map((t) => probeTokenAndRest(t))]);
     const after = credentialLabel(pickCredential());
     if (after !== before) console.log(`[auth] Credential switched: ${before} → ${after}`);
   }, MONITOR_INTERVAL_MS);
@@ -208,7 +253,7 @@ export function isApiKeyProblem(errorKind?: string, status?: number, text?: stri
 
 /** SDK 가 던진 오류 문구로 키 문제를 판별한다 ("Claude Code returned an error result: ..."). */
 export function isApiKeyProblemText(text: string): boolean {
-  return /Invalid API key|credit balance|billing|usage limit|spend limit|quota|regain access|rate limit|API Error: (401|402|403|429)/i.test(text);
+  return /Invalid API key|credit balance|billing|usage limit|spend limit|quota|regain access|rate limit|hit your (weekly |daily |5-hour )?limit|API Error: (401|402|403|429)/i.test(text);
 }
 
 /** 키를 쉬게 한다. 다른 키나 구독 로그인으로 넘어갈 수 있으면 true. */
@@ -216,13 +261,15 @@ export function markApiKeyResting(key: string, status?: number, detail = ""): bo
   const ms = status === 429 || /rate limit/i.test(detail) ? RATE_LIMIT_REST_MS : KEY_REST_MS;
   keyRestUntil.set(key, Date.now() + ms);
   const next = pickCredential();
-  const canSwitch = next !== null && !(next.kind === "apiKey" && next.key === key);
-  console.warn(`[auth] API key …${key.slice(-6)} ${status ?? ""} (${detail.slice(0, 120)}) — resting ${Math.round(ms / 60_000)}m${canSwitch ? `, switching to ${credentialLabel(next)}` : ", nothing else to use"}`);
+  const nextSecret = credentialSecret(next);
+  // 쉬는 인증으로 넘어가 봐야 같은 오류가 반복되므로, 쓸 수 있는 다른 인증이 있을 때만 전환한다
+  const canSwitch = next !== null && nextSecret !== key && !(nextSecret !== null && keyRestUntil.has(nextSecret));
+  console.warn(`[auth] credential …${key.slice(-6)} ${status ?? ""} (${detail.slice(0, 120)}) — resting ${Math.round(ms / 60_000)}m${canSwitch ? `, switching to ${credentialLabel(next)}` : ", nothing else to use"}`);
   return canSwitch;
 }
 
 export function markApiKeyOk(key: string): void {
-  if (keyRestUntil.delete(key)) console.log(`[auth] API key …${key.slice(-6)} usable again`);
+  if (keyRestUntil.delete(key)) console.log(`[auth] credential …${key.slice(-6)} usable again`);
 }
 
 /**
