@@ -1,4 +1,31 @@
 import { getConfig } from "../config.js";
+import { execFile } from "child_process";
+import { existsSync } from "fs";
+import { readFile, rm } from "fs/promises";
+import { homedir, tmpdir } from "os";
+import { join } from "path";
+import { promisify } from "util";
+import { randomUUID } from "crypto";
+
+const execFileAsync = promisify(execFile);
+const CLI_TIMEOUT_MS = 30_000;
+
+// npm edge-tts 는 마이크로소프트 인증 방식이 바뀐 뒤 403 으로 막혔다(2026-12).
+// 갱신이 잘 되는 파이썬 edge-tts CLI(`uv tool install edge-tts`)가 있으면 그것을 먼저 쓴다.
+function edgeTtsCliPath(): string | null {
+  const candidates = [process.env.EDGE_TTS_PATH, join(homedir(), ".local", "bin", "edge-tts")];
+  return candidates.find((p): p is string => Boolean(p && existsSync(p))) ?? null;
+}
+
+async function ttsViaCli(cli: string, text: string, voice: string): Promise<Buffer> {
+  const out = join(tmpdir(), `tts-${randomUUID()}.mp3`);
+  try {
+    await execFileAsync(cli, ["--voice", voice, `--text=${text}`, "--write-media", out], { timeout: CLI_TIMEOUT_MS });
+    return await readFile(out);
+  } finally {
+    await rm(out, { force: true });
+  }
+}
 
 // edge-tts ships uncompiled .ts as main entry, so we lazy-import the compiled output
 let _tts: ((text: string, options: { voice: string }) => Promise<Buffer>) | null = null;
@@ -61,6 +88,15 @@ export async function generateAudio(
   const truncatedText = cleanText.length > maxLength
     ? cleanText.slice(0, maxLength) + "... (truncated)"
     : cleanText;
+
+  const cli = edgeTtsCliPath();
+  if (cli) {
+    try {
+      return await ttsViaCli(cli, truncatedText, selectedVoice);
+    } catch (error) {
+      console.error("TTS (edge-tts CLI) error:", error instanceof Error ? error.message : error);
+    }
+  }
 
   try {
     const ttsFn = await getTTS();

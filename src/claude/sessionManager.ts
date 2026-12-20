@@ -21,6 +21,7 @@ import { getConfig } from "../config.js";
 import { interSessionBus } from "./interSessionBus.js";
 import { initThreadCreationQueue } from "../discord/threadCreationQueue.js";
 import { initMcpServerConfig, createMcpServerForSession } from "../mcp/subsessionMcpServer.js";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { formatAssistantMessage, formatResultMessage, generateThreadTitle } from "./messageFormatter.js";
 import { splitMessage, truncateMessage } from "../discord/utils/messageSplitter.js";
 import { createEndSessionButton } from "../discord/components/endSessionButton.js";
@@ -76,6 +77,15 @@ export function formatTokensKo(tokens: number): string {
   return `${Math.max(1, Math.round(tokens / 1_000))}천`;
 }
 
+/** 음성 비서 스레드 하나에만 적용하는 설정 (VoiceManager 가 등록한다) */
+export interface VoiceProfile {
+  threadId: string;
+  systemPrompt: string;
+  model: string;
+  autoCompactWindow: number;
+  createMcpServer: () => McpServer;
+}
+
 export type MessageCallback = (threadId: string, role: 'user' | 'assistant' | 'system', content: string, cost?: number) => void;
 
 export class SessionManager {
@@ -88,6 +98,31 @@ export class SessionManager {
   private pendingLoginSession: LoginSession | null = null;
   private pendingLoginResolve: ((token: string) => void) | null = null;
   private messageCallbacks: MessageCallback[] = [];
+  private voiceProfile: VoiceProfile | null = null;
+
+  setVoiceProfile(profile: VoiceProfile | null): void {
+    this.voiceProfile = profile;
+  }
+
+  private isVoiceThread(threadId: string | undefined): boolean {
+    return Boolean(threadId && this.voiceProfile?.threadId === threadId);
+  }
+
+  /** 세션에 고른 모델이 없으면 음성 비서 스레드는 음성용 모델을 쓴다 */
+  private modelFor(session: SessionInfo): string | undefined {
+    return session.model ?? (this.isVoiceThread(session.threadId) ? this.voiceProfile?.model : undefined);
+  }
+
+  /** subsession 도구에 음성 비서 스레드면 voice 도구를 더한다 */
+  private mcpServersFor(threadId: string, session: SessionInfo) {
+    const servers: Record<string, { type: 'sdk'; name: string; instance: McpServer }> = {
+      subsession: { type: 'sdk', name: 'subsession', instance: createMcpServerForSession(session) },
+    };
+    if (this.voiceProfile && this.isVoiceThread(threadId)) {
+      servers.voice = { type: 'sdk', name: 'voice', instance: this.voiceProfile.createMcpServer() };
+    }
+    return servers;
+  }
 
   /**
    * Get the current config (hot-reloaded).
@@ -449,17 +484,23 @@ export class SessionManager {
     }
   }
 
-  private systemPromptFor(session: SessionInfo | undefined) {
+  private systemPromptFor(session: SessionInfo | undefined, threadId?: string) {
+    if (this.voiceProfile && this.isVoiceThread(threadId ?? session?.threadId)) {
+      return { type: "preset" as const, preset: "claude_code" as const, append: this.voiceProfile.systemPrompt };
+    }
     return session && isSubsession(session) && session.subsessionSystemPrompt
       ? { type: "preset" as const, preset: "claude_code" as const, append: session.subsessionSystemPrompt }
       : { type: "preset" as const, preset: "claude_code" as const };
   }
 
   /** CLI 에 넘길 env — 인증 정보에 자동 압축 기준을 더한다 */
-  private queryEnv(credential: ReturnType<typeof pickCredential>): Record<string, string | undefined> {
+  private queryEnv(credential: ReturnType<typeof pickCredential>, threadId?: string): Record<string, string | undefined> {
+    const window = this.voiceProfile && this.isVoiceThread(threadId)
+      ? this.voiceProfile.autoCompactWindow
+      : this.config.auto_compact_window ?? 200_000;
     return {
       ...(credentialEnv(credential) ?? process.env),
-      CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(this.config.auto_compact_window ?? 200_000),
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window),
     };
   }
 
@@ -495,9 +536,9 @@ export class SessionManager {
           maxTurns: 1,
           abortController: session.abortController,
           resume: session.sessionId,
-          env: this.queryEnv(credential),
+          env: this.queryEnv(credential, session.threadId),
           ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
-          ...(session.model ? { model: session.model } : {}),
+          ...(this.modelFor(session) ? { model: this.modelFor(session) } : {}),
         },
       });
       for await (const message of response) {
@@ -538,7 +579,7 @@ export class SessionManager {
     thread.sendTyping().catch(() => {});
     try {
       const before = session.contextTokens;
-      const result = await this.runCompact(session, pickCredential());
+      const result = await this.runCompact(session, pickCredential(this.isVoiceThread(threadId)));
       if (result.ok) {
         const size = result.preTokens ?? before;
         await thread.send(`-# 대화를 요약했습니다${size ? ` (${formatTokensKo(size)} 토큰)` : ""}. 다음 메시지부터 요약본으로 이어갑니다.`).catch(() => {});
@@ -666,7 +707,8 @@ export class SessionManager {
     // API 키 모드면 쉬는 중이 아닌 첫 키로 실행한다. 키가 한도·크레딧·인증 문제를 내면
     // 그 키를 쉬게 하고 다음 키로 같은 세션을 이어간다 (switchApiKey).
     // 쓸 수 있는 키가 없으면 이 기기에 로그인된 Claude Code 구독으로 실행한다.
-    const credential = pickCredential();
+    const isVoice = this.isVoiceThread(threadId);
+    const credential = pickCredential(isVoice);
     const apiKey = credentialSecret(credential);
     let keyProblem: { status?: number; detail: string } | null = null;
     const switchApiKey = async (): Promise<boolean> => {
@@ -705,7 +747,8 @@ export class SessionManager {
 
       const currentMode = session?.mode ?? "action";
       const modePrompt = this.getModePrompt(currentMode);
-      const channelSystemPrompt = this.config.channel_system_prompts[channelId] ?? "";
+      // 음성 비서는 역할을 시스템 프롬프트로 받으므로 채널 프롬프트를 섞지 않는다
+      const channelSystemPrompt = isVoice ? "" : this.config.channel_system_prompts[channelId] ?? "";
       const globalContext = this.config.global_context ?? "";
 
       // Build final prompt with channel context (only on first message) and mode
@@ -877,16 +920,14 @@ export class SessionManager {
       };
 
       // Build MCP servers config if session exists (for subsession tools)
-      const mcpServersConfig = session ? {
-        subsession: {
-          type: 'sdk' as const,
-          name: 'subsession',
-          instance: createMcpServerForSession(session),
-        },
-      } : undefined;
+      const mcpServersConfig = session
+        ? this.mcpServersFor(threadId, session)
+        : isVoice && this.voiceProfile
+          ? { voice: { type: 'sdk' as const, name: 'voice', instance: this.voiceProfile.createMcpServer() } }
+          : undefined;
 
       // 서브세션인 경우 커스텀 시스템 프롬프트 추가
-      const systemPromptConfig = this.systemPromptFor(session);
+      const systemPromptConfig = this.systemPromptFor(session, threadId);
 
       // 쉬는 사이 캐시가 식었고 대화가 크면 먼저 요약한다 (키 전환·인증 재시도로 다시 들어온 경우는 건너뛴다)
       if (session && keyRetries === 0 && !authRetried && this.shouldCompactBeforeTurn(session)) {
@@ -912,12 +953,14 @@ export class SessionManager {
           maxBudgetUsd: this.config.max_budget_usd,
           abortController,
           canUseTool,
-          allowedTools: ['mcp__subsession__*'],
+          allowedTools: isVoice ? ['mcp__subsession__*', 'mcp__voice__*'] : ['mcp__subsession__*'],
           ...(mcpServersConfig ? { mcpServers: mcpServersConfig } : {}),
-          env: this.queryEnv(credential),
+          env: this.queryEnv(credential, threadId),
           ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
           ...(session?.sessionId ? { resume: session.sessionId } : {}),
-          ...(session?.model || this.pendingModels.get(threadId) ? { model: session?.model ?? this.pendingModels.get(threadId) } : {}),
+          ...(session?.model || this.pendingModels.get(threadId) || isVoice
+            ? { model: session?.model ?? this.pendingModels.get(threadId) ?? this.voiceProfile?.model }
+            : {}),
           // CLI 는 xhigh 를 지원하지만 SDK 타입(EffortLevel)에는 아직 없어 캐스팅한다.
           ...(session?.effort || this.pendingEfforts.get(threadId)
             ? { effort: (session?.effort ?? this.pendingEfforts.get(threadId)) as "high" }
@@ -963,13 +1006,7 @@ export class SessionManager {
                 this.persistSession(session);
               }
 
-              response.setMcpServers({
-                subsession: {
-                  type: 'sdk',
-                  name: 'subsession',
-                  instance: createMcpServerForSession(session),
-                },
-              }).catch((err) => {
+              response.setMcpServers(this.mcpServersFor(threadId, session)).catch((err) => {
                 console.error(`Failed to set MCP servers for thread ${threadId}:`, err);
               });
             } else {
@@ -1022,18 +1059,12 @@ export class SessionManager {
               }
 
               // 메인 세션용 MCP 서버 설정 (parent 도구들)
-              response.setMcpServers({
-                subsession: {
-                  type: 'sdk',
-                  name: 'subsession',
-                  instance: createMcpServerForSession(sessionInfo),
-                },
-              }).catch((err) => {
+              response.setMcpServers(this.mcpServersFor(threadId, sessionInfo)).catch((err) => {
                 console.error(`Failed to set MCP servers for thread ${threadId}:`, err);
               });
 
               // Rename thread based on user's first message
-              const title = generateThreadTitle(userMessage);
+              const title = isVoice ? null : generateThreadTitle(userMessage);
               if (title) {
                 thread.setName(title).catch((err) => {
                   console.error(`Failed to rename thread ${threadId}:`, err);
@@ -1085,7 +1116,8 @@ export class SessionManager {
               for (let i = 0; i < chunks.length; i++) {
                 const isLastChunk = i === chunks.length - 1;
 
-                if (isLastChunk && this.config.tts_enabled) {
+                // 음성 비서 답은 HTTP 로 소리를 따로 만들어 돌려주므로 디스코드용 음성은 건너뛴다
+                if (isLastChunk && this.config.tts_enabled && !isVoice) {
                   // Generate TTS for the full response
                   const ttsText = extractTextForTTS(text);
                   const audioBuffer = await generateAudio(ttsText);

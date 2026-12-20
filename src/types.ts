@@ -68,6 +68,22 @@ export interface AppConfig {
   // 대화 압축(컨텍스트 요약) — 토큰 사용량을 줄이기 위한 기준
   auto_compact_window?: number;  // 이 토큰 수를 넘으면 Claude Code 가 자동 압축한다 (기본 200000)
   idle_compact_min_tokens?: number;  // 캐시가 식은 뒤 첫 메시지에서 이 크기 이상이면 먼저 압축한다 (기본 120000)
+  voice?: VoiceConfig;  // 음성 비서(시리 단축어 → HTTP) 설정. 없으면 꺼진다
+}
+
+/** 음성 비서: 대화 세션 하나가 작업을 다른 스레드에 맡기고 관리한다 */
+export interface VoiceConfig {
+  enabled: boolean;
+  dispatch_channel_id: string;     // 음성 비서 스레드와 맡긴 작업 스레드를 만들 채널
+  model?: string;                  // 음성 대화 모델 (기본 claude-sonnet-5-5)
+  worker_model?: string;           // 맡긴 작업 모델 (없으면 기본 모델)
+  auto_compact_window?: number;    // 음성 대화 자동 압축 기준 (기본 100000)
+  idle_compact_after_ms?: number;  // 마지막 대화 뒤 이만큼 조용하면 미리 압축 (기본 300000)
+  idle_compact_min_tokens?: number; // 미리 압축할 최소 크기 (기본 65000)
+  max_running_tasks?: number;      // 동시에 돌릴 맡긴 작업 수 (기본 3)
+  http_host?: string;              // 기본 0.0.0.0 (토큰 필수)
+  http_port?: number;              // 기본 3858
+  reply_timeout_ms?: number;       // 이 안에 답이 없으면 "맡겨 뒀다"로 먼저 답한다 (기본 50000)
 }
 
 export interface ChannelDisplayConfig {
