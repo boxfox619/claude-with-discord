@@ -96,7 +96,9 @@ client.once("ready", () => {
   manager
     .start()
     .then(() => {
-      voiceServer = startVoiceHttp(manager, { host: voice.http_host, port: voice.http_port });
+      const dispatch = client.channels.cache.get(voice.dispatch_channel_id);
+      const guildId = dispatch && "guildId" in dispatch ? dispatch.guildId : undefined;
+      voiceServer = startVoiceHttp(manager, { host: voice.http_host, port: voice.http_port, guildId });
     })
     .catch((err) => console.error("[voice] Failed to start:", err));
 });
