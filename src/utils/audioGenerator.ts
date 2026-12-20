@@ -69,11 +69,6 @@ export async function generateAudio(
 ): Promise<Buffer | null> {
   const config = getConfig() as TTSConfig;
 
-  // Check if TTS is enabled
-  if (config.tts_enabled === false) {
-    return null;
-  }
-
   // Use configured voice or default to Korean female
   const selectedVoice = voice ?? config.tts_voice ?? "ko-KR-SunHiNeural";
 

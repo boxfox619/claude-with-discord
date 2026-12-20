@@ -50,7 +50,6 @@ export interface AppConfig {
   whisper_mode?: "api" | "local";  // "api" uses OpenAI API, "local" uses local whisper CLI
   whisper_model?: string;  // For local mode: tiny, base, small, medium, large
   // TTS settings
-  tts_enabled?: boolean;  // Enable TTS for Claude responses (default: false)
   tts_voice?: string;  // Voice to use: ko-KR-SunHiNeural (female), ko-KR-InJoonNeural (male)
   // Visualization settings
   visualization_enabled?: boolean;  // Enable web visualization (default: false)
