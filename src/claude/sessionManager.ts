@@ -1,7 +1,7 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { execSync } from "node:child_process";
 import type { PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
-import { AttachmentBuilder, type Client, type Message, type ThreadChannel } from "discord.js";
+import { type Client, type Message, type ThreadChannel } from "discord.js";
 import type {
   AppConfig,
   SessionInfo,
@@ -30,7 +30,6 @@ import { createModeSelect, getModeDescription } from "../discord/components/mode
 import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } from "../discord/components/permissionButtons.js";
 import { createQuestionComponents, formatQuestionMessage, type Question } from "../discord/components/questionButtons.js";
 import { saveDiscordImage, formatPendingImagesList } from "../utils/imageSaver.js";
-import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import { apiKeyCount, credentialEnv, credentialSecret, isApiKeyProblem, isApiKeyProblemText, isAuthenticated, markApiKeyOk, markApiKeyResting, pickCredential, refreshToken, refreshBotToken, startLogin, type LoginSession } from "../services/claudeAuth.js";
 
 // API 키 한도 문제로 다음 키로 넘어갈 때 같은 세션을 이어서 처리하게 하는 프롬프트
@@ -1112,31 +1111,9 @@ export class SessionManager {
               // Emit message for visualization
               this.emitMessage(threadId, 'assistant', text);
 
-              // Send all chunks, with TTS on the last chunk if enabled
-              for (let i = 0; i < chunks.length; i++) {
-                const isLastChunk = i === chunks.length - 1;
-
-                // 음성 비서 답은 HTTP 로 소리를 따로 만들어 돌려주므로 디스코드용 음성은 건너뛴다
-                if (isLastChunk && this.config.tts_enabled && !isVoice) {
-                  // Generate TTS for the full response
-                  const ttsText = extractTextForTTS(text);
-                  const audioBuffer = await generateAudio(ttsText);
-
-                  if (audioBuffer) {
-                    const attachment = new AttachmentBuilder(audioBuffer, {
-                      name: "response.mp3",
-                      description: "Claude's response audio",
-                    });
-                    await thread.send({
-                      content: chunks[i],
-                      files: [attachment],
-                    });
-                  } else {
-                    await thread.send(chunks[i]);
-                  }
-                } else {
-                  await thread.send(chunks[i]);
-                }
+              // 작업 세션은 글로만 답한다. 음성은 아이패드 음성 세션(/voice/ask)만 만든다
+              for (const chunk of chunks) {
+                await thread.send(chunk);
               }
             }
           }
