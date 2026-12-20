@@ -5,14 +5,14 @@
  *   ?format=json       → {"reply", "timedOut", "elapsedMs", "contextTokens"}
  * GET /voice/board       아이패드 작업 현황판 화면(빈 껍데기, 열쇠는 ?k= 로 한 번 받아 기기에 저장)
  * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>. boardKey() 참고)
- * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <현황판 열쇠>, 형식은 /voice/ask 와 같다)
+ * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
  */
 import express from "express";
 import type { Server } from "http";
 import { timingSafeEqual } from "crypto";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
-import { boardKey, readWorkBoard } from "./workBoard.js";
+import { boardKey, boardTalkKey, readWorkBoard } from "./workBoard.js";
 import { WORK_BOARD_HTML } from "./workBoardPage.js";
 
 const DEFAULT_HOST = "0.0.0.0";
@@ -87,11 +87,12 @@ export function startVoiceHttp(manager: VoiceManager, options: { host?: string; 
     }
   }
 
-  // 현황판 화면의 늘 듣기. 아이패드에 저장된 현황판 열쇠로 말을 보낸다 (본문을 읽기 전에 열쇠부터 본다)
+  // 현황판 화면의 늘 듣기. 주소에 남는 현황판 열쇠가 아니라 기기에만 넣어 둔 명령 열쇠로 받는다 (본문보다 열쇠를 먼저 본다)
+  const talkKey = boardTalkKey(token);
   app.post(
     "/voice/board/ask",
     (req, res, next) => {
-      if (isValidToken(req.header("authorization"), readKey)) return next();
+      if (isValidToken(req.header("authorization"), talkKey)) return next();
       res.status(401).json({ error: "unauthorized" });
     },
     express.json({ limit: "20kb" }),

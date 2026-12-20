@@ -15,6 +15,11 @@ export function boardKey(voiceToken: string): string {
   return createHmac("sha256", voiceToken).update("work-board-read").digest("hex").slice(0, 40);
 }
 
+/** 현황판 화면이 음성 명령을 보낼 때 쓰는 열쇠. 주소에 넣지 않고 기기에 한 번 넣어 둔다 */
+export function boardTalkKey(voiceToken: string): string {
+  return createHmac("sha256", voiceToken).update("work-board-talk").digest("hex").slice(0, 40);
+}
+
 const DONE_TTL_MS = 24 * 3600 * 1000; // board.py 의 끝남 목록과 같은 기준
 
 export type BoardGroup = "decision" | "stop" | "run" | "done";

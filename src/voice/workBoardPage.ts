@@ -1,6 +1,7 @@
 /**
  * 아이패드 홈 화면에 붙여 두는 작업 현황판 화면. 데이터는 /voice/board.json 에서 받는다.
  * 화면이 켜져 있는 동안 늘 듣다가 「클로드」 다음 말을 /voice/board/ask 로 보내고 답을 읽어 준다.
+ * 명령에는 현황판 열쇠가 아닌 따로 넣은 명령 열쇠(boardTalkKey)를 쓴다.
  * (이 문자열은 TS 템플릿이라 스크립트 안에 역따옴표·역슬래시를 쓰지 않는다)
  */
 export const WORK_BOARD_HTML = `<!doctype html>
@@ -94,7 +95,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
 <script>
 (function () {
   var q = new URLSearchParams(location.search);
-  if (q.get("k")) localStorage.setItem("voiceBoardKey", q.get("k"));
+  if (q.get("k")) { localStorage.setItem("voiceBoardKey", q.get("k")); history.replaceState(null, "", location.pathname); }
   var key = localStorage.getItem("voiceBoardKey") || "";
   var GROUPS = ["decision", "stop", "run", "done"];
   var EMPTY = { decision: "없음", stop: "없음", run: "진행 중인 작업 없음", done: "없음" };
@@ -173,13 +174,17 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var R = window.SpeechRecognition || window.webkitSpeechRecognition;
   var pill = document.getElementById("talk");
   var box = document.getElementById("voice");
-  var key = localStorage.getItem("voiceBoardKey") || "";
-  var WAKE = /(클로드|클라우드|글로드|크로드|claude)( ?야| ?아)?/gi;
+  // 명령 열쇠는 주소에 두지 않고 기기에 한 번 넣어 둔다 (현황판 열쇠와 따로)
+  var TALK_KEY = "voiceTalkKey";
+  var WAKE = /(클로드|글로드|크로드|claude)( ?야| ?아)?/gi;
   var SILENCE_MS = 1600;      // 말이 끝났다고 보는 조용한 시간
   var WAIT_COMMAND_MS = 7000; // 「클로드」만 듣고 다음 말을 기다리는 시간
+  var ASK_TIMEOUT_MS = 130000;
+  var BUSY_LIMIT_MS = 240000; // 무슨 일이 있어도 이 시간 뒤엔 다시 듣는다
   var ANSWER_SHOW_MS = 90000;
-  var rec = null, busy = false, blocked = false, timer = 0, hideTimer = 0, startedAt = 0, retryMs = 300;
-  var player = new Audio();
+  var QUIET_ERRORS = { "no-speech": 1, "aborted": 1 };
+  var rec = null, busy = 0, blocked = false, timer = 0, hideTimer = 0, startedAt = 0, retryMs = 300, lastError = "";
+  var player = new Audio(), audioUrl = "";
 
   function setPill(s, text) { pill.dataset.s = s; pill.textContent = text; }
   function show(q, a) {
@@ -190,18 +195,22 @@ export const WORK_BOARD_HTML = `<!doctype html>
     if (a) hideTimer = setTimeout(function () { show("", ""); }, ANSWER_SHOW_MS);
   }
   function idle() { setPill("listen", "🎙 「클로드」 하고 부르세요"); }
+  function talkKey() { return localStorage.getItem(TALK_KEY) || ""; }
   if (!R) { setPill("off", "이 기기는 음성 인식이 안 돼요"); return; }
 
   function listen() {
     if (rec || busy || blocked || document.visibilityState !== "visible") return;
+    if (!talkKey()) { setPill("off", "🎙 눌러서 열쇠 넣기"); return; }
     rec = new R();
     rec.lang = "ko-KR"; rec.continuous = true; rec.interimResults = true;
+    lastError = "";
     rec.onresult = function (e) {
       var t = "";
       for (var i = 0; i < e.results.length; i++) t += e.results[i][0].transcript;
       heard(t);
     };
     rec.onerror = function (e) {
+      lastError = e.error;
       if (e.error === "not-allowed" || e.error === "service-not-allowed") {
         blocked = true;
         setPill("off", "🎙 눌러서 듣기 켜기");
@@ -211,8 +220,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
       rec = null;
       clearTimeout(timer);
       if (busy || blocked) return;
-      // 금방 끝나면(오류·권한 대기) 점점 늦게, 오래 듣다 끝나면 바로 다시 듣는다
-      retryMs = Date.now() - startedAt < 3000 ? Math.min(retryMs * 2, 30000) : 300;
+      // 조용해서 끝난 건 바로 다시 듣고, 진짜 오류로 금방 끝나면 점점 늦게 다시 시도한다
+      var failedFast = !QUIET_ERRORS[lastError] && Date.now() - startedAt < 3000;
+      retryMs = failedFast ? Math.min(retryMs * 2, 30000) : 300;
       setTimeout(listen, retryMs);
     };
     try { startedAt = Date.now(); rec.start(); idle(); } catch (err) { rec = null; setTimeout(listen, 3000); }
@@ -233,25 +243,39 @@ export const WORK_BOARD_HTML = `<!doctype html>
     }, command ? SILENCE_MS : WAIT_COMMAND_MS);
   }
 
-  function done() { busy = false; idle(); listen(); }
-  function speak(text) {
-    if (!window.speechSynthesis || !text) return done();
-    var u = new SpeechSynthesisUtterance(text);
-    u.lang = "ko-KR"; u.onend = done; u.onerror = done;
-    speechSynthesis.speak(u);
-  }
   function ask(command) {
-    busy = true;
+    var id = ++busy; // 이 질문이 끝났는지는 id 로 가린다 (여러 경로에서 done 이 불려도 한 번만)
+    var ctl = new AbortController();
+    var watchdog = setTimeout(function () { ctl.abort(); done(); }, BUSY_LIMIT_MS);
+    function done() {
+      if (busy !== id) return;
+      busy = 0;
+      clearTimeout(watchdog);
+      player.onended = player.onerror = player.onpause = null;
+      if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = ""; }
+      idle(); listen();
+    }
+    function speak(text) {
+      if (!window.speechSynthesis || !text) return done();
+      var u = new SpeechSynthesisUtterance(text);
+      u.lang = "ko-KR"; u.onend = done; u.onerror = done;
+      speechSynthesis.speak(u);
+      // 소리 재생이 막히면 끝 신호가 안 올 수 있다
+      setTimeout(done, Math.min(text.length * 250 + 5000, 90000));
+    }
     if (rec) rec.abort();
     setPill("busy", "생각 중…");
     show(command, "");
     var replyText = "";
+    var askTimer = setTimeout(function () { ctl.abort(); }, ASK_TIMEOUT_MS);
     fetch("/voice/board/ask", {
       method: "POST",
-      headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-      body: JSON.stringify({ text: command })
+      headers: { Authorization: "Bearer " + talkKey(), "Content-Type": "application/json" },
+      body: JSON.stringify({ text: command }),
+      signal: ctl.signal
     })
       .then(function (r) {
+        if (r.status === 401) throw new Error("열쇠가 맞지 않아요. 열쇠를 다시 넣어 주세요.");
         if (!r.ok) throw new Error("답을 받지 못했어요 (" + r.status + ")");
         var type = r.headers.get("Content-Type") || "";
         if (type.indexOf("json") >= 0) return r.json().then(function (d) { replyText = d.reply || ""; return null; });
@@ -259,20 +283,34 @@ export const WORK_BOARD_HTML = `<!doctype html>
         return r.blob();
       })
       .then(function (audio) {
+        clearTimeout(askTimer);
+        if (busy !== id) return;
         show(command, replyText);
         setPill("busy", "답하는 중…");
         if (!audio) return speak(replyText);
-        player.src = URL.createObjectURL(audio);
-        player.onended = function () { URL.revokeObjectURL(player.src); done(); };
-        player.play().catch(function () { speak(replyText); });
+        audioUrl = URL.createObjectURL(audio);
+        player.src = audioUrl;
+        player.onended = player.onerror = player.onpause = done;
+        player.play().catch(function () { player.onended = player.onerror = player.onpause = null; speak(replyText); });
       })
-      .catch(function (e) { show(command, e.message || "연결되지 않아요"); done(); });
+      .catch(function (e) {
+        clearTimeout(askTimer);
+        show(command, e.name === "AbortError" ? "답이 너무 늦어요. 디스코드를 확인해 주세요." : e.message || "연결되지 않아요");
+        done();
+      });
   }
 
-  // 한 번 눌러 두면 소리 재생 제한이 풀린다. 막혔던 듣기도 다시 켠다
+  // 한 번 눌러 두면 소리 재생 제한이 풀린다. 열쇠가 없으면 받고, 막혔던 듣기도 다시 켠다
   document.addEventListener("pointerdown", function () {
     if (!player.src) { player.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA="; player.play().catch(function () {}); }
     if (blocked) { blocked = false; listen(); }
+  });
+  pill.addEventListener("click", function () {
+    if (talkKey()) return;
+    var k = (prompt("음성 명령 열쇠를 넣어 주세요") || "").trim();
+    if (!k) return;
+    localStorage.setItem(TALK_KEY, k);
+    listen();
   });
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible") listen();
