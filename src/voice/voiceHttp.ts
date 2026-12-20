@@ -3,12 +3,16 @@
  * POST /voice/ask {"text": "..."}  (Authorization: Bearer <VOICE_API_TOKEN>)
  *   ?format=mp3 (기본) → audio/mpeg, 답 글자는 X-Reply-Text 헤더(URL 인코딩)
  *   ?format=json       → {"reply", "timedOut", "elapsedMs", "contextTokens"}
+ * GET /voice/board       아이패드 작업 현황판 화면(빈 껍데기, 열쇠는 ?k= 로 한 번 받아 기기에 저장)
+ * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>, 읽기 전용. boardKey() 참고)
  */
 import express from "express";
 import type { Server } from "http";
 import { timingSafeEqual } from "crypto";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
+import { boardKey, readWorkBoard } from "./workBoard.js";
+import { WORK_BOARD_HTML } from "./workBoardPage.js";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
@@ -22,7 +26,7 @@ function isValidToken(header: string | undefined, expected: string): boolean {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
-export function startVoiceHttp(manager: VoiceManager, options: { host?: string; port?: number }): Server | null {
+export function startVoiceHttp(manager: VoiceManager, options: { host?: string; port?: number; guildId?: string }): Server | null {
   const token = process.env.VOICE_API_TOKEN?.trim();
   if (!token || token.length < MIN_TOKEN_LENGTH) {
     console.warn("[voice] VOICE_API_TOKEN 이 없거나 너무 짧아 음성 HTTP 를 켜지 않습니다.");
@@ -32,6 +36,28 @@ export function startVoiceHttp(manager: VoiceManager, options: { host?: string; 
   const app = express();
   app.get("/voice/health", (_req, res) => {
     res.json({ ok: true });
+  });
+  // 화면 껍데기에는 데이터가 없다. 데이터는 아래 토큰 검사를 거친 board.json 으로만 나간다
+  app.get("/voice/board", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.type("html").send(WORK_BOARD_HTML);
+  });
+
+  // 현황판 데이터는 읽기 전용 열쇠로만 연다. 주소창(?k=)에 남는 열쇠라 음성 열쇠와 나눈다
+  const readKey = boardKey(token);
+  app.get("/voice/board.json", (req, res) => {
+    if (!isValidToken(req.header("authorization"), readKey)) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    const board = readWorkBoard(options.guildId);
+    if (!board) {
+      res.status(503).json({ error: "작업 보드 상태 파일을 읽지 못했습니다" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.json(board);
   });
 
   // 본문을 읽기 전에 토큰부터 본다
