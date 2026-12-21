@@ -15,12 +15,13 @@ const CLIP_DIR = resolve(process.cwd(), "data", "homecam");
 const KEEP_CLIPS_MS = 14 * 24 * 3600 * 1000;
 const DISCORD_FILE_LIMIT = 9.5 * 1024 * 1024;
 const MENTION_EVERY_MS = 2 * 60 * 1000; // 알림이 쏟아지지 않게 부르는 간격
-const ARM_CHECK_MS = 90 * 1000; // 켠 뒤 이 안에 카메라가 안 켜지면 알린다
+const SILENT_LIMIT_MS = 3 * 60 * 1000; // 카메라 생존 신호가 이만큼 끊기면 알린다
+const WATCH_EVERY_MS = 60 * 1000;
 const MAX_POSTS_PER_HOUR = 60;
 const ON_COMMAND = /^!?\s*외출\s*(모드)?\s*(켜|켜줘|켜기|시작|on)\s*$/i;
 const OFF_COMMAND = /^!?\s*(귀가|외출\s*(모드)?\s*(꺼|꺼줘|끄기|끝|off))\s*$/i;
 
-export type CamEvent = "armed" | "snap" | "clip";
+export type CamEvent = "alive" | "snap" | "clip";
 
 interface CamState {
   away: boolean;
@@ -52,10 +53,11 @@ function extensionFor(mime: string, kind: CamEvent): string {
 
 export class HomeCam {
   private state: CamState = readState();
-  private armedAt = 0;
+  private lastSeenAt = 0; // 아이패드 카메라가 마지막으로 살아 있다고 알린 때
+  private announced = false; // 이번 외출에 「지켜보기 시작」을 올렸는지
+  private silentWarned = false;
   private lastMentionAt = 0;
   private postTimes: number[] = [];
-  private armTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly client: Client,
@@ -71,6 +73,9 @@ export class HomeCam {
     this.client.on("messageCreate", (message) => {
       this.handleCommand(message).catch((err) => console.error("[homecam] command failed:", err));
     });
+    setInterval(() => {
+      this.watchSilence().catch((err) => console.error("[homecam] watch failed:", err));
+    }, WATCH_EVERY_MS).unref();
   }
 
   async setAway(on: boolean, source: string): Promise<void> {
@@ -80,8 +85,8 @@ export class HomeCam {
     }
     this.state = on ? { away: true, since: new Date().toISOString() } : { away: false };
     writeFileSync(STATE_PATH, JSON.stringify(this.state, null, 2));
-    if (this.armTimer) clearTimeout(this.armTimer);
-    if (on) this.armTimer = setTimeout(() => this.warnIfNotArmed(), ARM_CHECK_MS);
+    this.announced = false;
+    this.silentWarned = false;
     const text = on
       ? `🏠 외출 모드 켰어요 (${source}). 아이패드가 움직임을 볼 때만 사진과 영상을 올려요.`
       : `🏠 외출 모드 껐어요 (${source}).`;
@@ -91,15 +96,14 @@ export class HomeCam {
   /** 아이패드 화면이 보낸 사진·영상. 외출 모드가 아닐 때 온 것은 버린다 */
   async receive(kind: CamEvent, body: Buffer, mime: string): Promise<boolean> {
     if (!this.state.away) return false;
-    if (kind === "armed") {
-      this.armedAt = Date.now();
-      await this.post("📷 아이패드 카메라가 지켜보기 시작했어요.");
+    if (kind === "alive") {
+      await this.markAlive();
       return true;
     }
-    if (!this.allowPost()) return false;
     const now = new Date();
-    const name = `${fileStamp(now)}-${kind}.${extensionFor(mime, kind)}`;
-    const path = this.saveClip(name, body);
+    const name = `${fileStamp(now)}-${now.getMilliseconds()}-${kind}.${extensionFor(mime, kind)}`;
+    const path = this.saveClip(name, body); // 디스코드 한도에 걸려도 Mac 에는 남긴다
+    if (!this.allowPost()) return true;
     const label = kind === "snap" ? `🚨 움직임 감지 ${formatTime(now)}` : `🎥 영상 ${formatTime(now)}`;
     if (body.length > DISCORD_FILE_LIMIT) {
       await this.post(`${label} — 파일이 커서 Mac 에만 저장했어요: ${path}`, undefined, kind === "snap");
@@ -127,10 +131,25 @@ export class HomeCam {
     return isAllowedUser(getConfig(), message.author.id) ? "디스코드" : null;
   }
 
-  private async warnIfNotArmed(): Promise<void> {
-    this.armTimer = null;
-    if (!this.state.away || this.armedAt >= Date.parse(this.state.since ?? "")) return;
-    await this.post("⚠️ 아이패드 카메라가 아직 안 켜졌어요. 현황판 화면이 켜져 있는지 봐 주세요.", undefined, true);
+  private async markAlive(): Promise<void> {
+    this.lastSeenAt = Date.now();
+    if (this.silentWarned) {
+      this.silentWarned = false;
+      await this.post("📷 아이패드 카메라가 다시 지켜보고 있어요.");
+      return;
+    }
+    if (this.announced) return;
+    this.announced = true;
+    await this.post("📷 아이패드 카메라가 지켜보기 시작했어요.");
+  }
+
+  /** 외출 중에 카메라 생존 신호가 끊기면 한 번 알린다 (켠 직후 안 켜지는 경우 포함) */
+  private async watchSilence(): Promise<void> {
+    if (!this.state.away || this.silentWarned) return;
+    const since = Math.max(this.lastSeenAt, Date.parse(this.state.since ?? "") || 0);
+    if (Date.now() - since < SILENT_LIMIT_MS) return;
+    this.silentWarned = true;
+    await this.post("⚠️ 아이패드 카메라 신호가 3분째 없어요. 현황판 화면이 켜져 있는지 봐 주세요.", undefined, true);
   }
 
   private allowPost(): boolean {

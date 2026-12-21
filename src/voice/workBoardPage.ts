@@ -160,10 +160,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
         if (!r.ok) throw new Error("보드를 읽지 못했습니다 (" + r.status + ")");
         return r.json();
       })
-      .then(function (d) {
-        lastOk = Date.now(); showErr(""); render(d); stamp();
-        window.dispatchEvent(new CustomEvent("board", { detail: d }));
-      })
+      .then(function (d) { lastOk = Date.now(); showErr(""); render(d); stamp(); })
       .catch(function (e) { showErr(e.message || "Mac Pro 에 연결되지 않습니다"); stamp(); });
   }
   function wake() {
@@ -326,10 +323,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
     if (document.visibilityState === "visible") listen();
     else if (rec) rec.abort();
   });
-  window.addEventListener("board", function (e) {
-    var next = !!(e.detail && e.detail.away);
-    if (next === away) return;
-    away = next;
+  window.addEventListener("away", function (e) {
+    away = !!e.detail;
     if (away && rec) rec.abort();
     listen();
   });
@@ -350,7 +345,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var MAX_CLIP_MS = 30000;
   var COOLDOWN_MS = 15000;      // 영상 하나 끝나고 다음 영상까지 쉬는 시간
   var RETRY_MS = 30000;
-  var away = false, stream = null, loop = 0, prev = null, hits = 0;
+  var AWAY_POLL_MS = 10000;
+  var ALIVE_MS = 60000;         // 카메라가 살아 있다고 서버에 알리는 간격 (끊기면 서버가 알린다)
+  var away = false, stream = null, starting = false, retryTimer = 0, loop = 0, aliveLoop = 0, prev = null, hits = 0;
   var rec = null, chunks = [], lastMotion = 0, clipStart = 0, lastEnd = 0;
   var small = document.createElement("canvas");
   small.width = W; small.height = H;
@@ -364,28 +361,40 @@ export const WORK_BOARD_HTML = `<!doctype html>
       body: blob || ""
     }).then(function (r) {
       if (r.status === 401) setNote("🏠 외출 모드 · 열쇠가 맞지 않아 보내지 못해요");
-    }).catch(function () {});
+      else if (!r.ok) setNote("🏠 외출 모드 · 보내지 못했어요 (" + r.status + ")");
+    }).catch(function () { setNote("🏠 외출 모드 · Mac 에 연결되지 않아요"); });
+  }
+  function live() {
+    return stream && stream.getVideoTracks().some(function (t) { return t.readyState === "live"; });
   }
   function start() {
-    if (stream) return;
+    if (starting || !away) return;
+    if (stream && live()) return;
+    if (stream) stop(); // iOS 가 끊어 버린 카메라는 정리하고 다시 켠다
     if (!navigator.mediaDevices) { setNote("🏠 외출 모드 · 카메라는 https 주소에서만 켜져요"); return; }
+    starting = true;
     setNote("🏠 외출 모드 · 카메라 켜는 중");
     navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } })
       .then(function (s) {
+        starting = false;
         if (!away) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
         stream = s; video.srcObject = s; video.play().catch(function () {});
+        s.getVideoTracks().forEach(function (t) { t.onended = function () { if (stream === s) { stop(); start(); } }; });
         prev = null; hits = 0;
         loop = setInterval(check, CHECK_MS);
+        aliveLoop = setInterval(function () { if (live()) send("alive", null); }, ALIVE_MS);
         setNote("🏠 외출 모드 · 지켜보는 중");
-        send("armed", null);
+        send("alive", null);
       })
       .catch(function (e) {
+        starting = false;
         setNote("🏠 외출 모드 · 카메라를 켜지 못했어요 (" + (e.name || "오류") + ")");
-        setTimeout(function () { if (away) start(); }, RETRY_MS);
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(start, RETRY_MS);
       });
   }
   function stop() {
-    clearInterval(loop);
+    clearInterval(loop); clearInterval(aliveLoop); clearTimeout(retryTimer);
     if (rec && rec.state !== "inactive") rec.stop();
     if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
     stream = null; video.srcObject = null;
@@ -418,6 +427,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     c.toBlob(function (b) { if (b) send("snap", b); }, "image/jpeg", 0.75);
   }
   function begin() {
+    lastEnd = Date.now(); // 녹화기를 못 만들어도 사진이 쉬지 않고 나가지 않게
     snapshot();
     if (!window.MediaRecorder) return;
     var type = MediaRecorder.isTypeSupported("video/mp4") ? "video/mp4" : "video/webm";
@@ -434,16 +444,26 @@ export const WORK_BOARD_HTML = `<!doctype html>
     rec.start(1000);
     setNote("🏠 외출 모드 · 움직임 녹화 중");
   }
-  window.addEventListener("board", function (e) {
-    var next = !!(e.detail && e.detail.away);
+  function setAway(next) {
     if (next === away) return;
     away = next;
     document.body.classList.toggle("away", away);
+    window.dispatchEvent(new CustomEvent("away", { detail: away }));
     if (away) start(); else { stop(); setNote(""); }
-  });
+  }
+  // 외출 여부는 집이 비었다는 뜻이라 현황판 열쇠가 아닌 명령 열쇠로만 묻는다
+  function poll() {
+    if (!localStorage.getItem(TALK_KEY)) return;
+    fetch("/voice/board/away", { headers: { Authorization: "Bearer " + localStorage.getItem(TALK_KEY) }, cache: "no-store" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) { if (d) setAway(!!d.away); if (away) start(); })
+      .catch(function () {});
+  }
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible" && away) start();
+    if (document.visibilityState === "visible") poll();
   });
+  poll();
+  setInterval(poll, AWAY_POLL_MS);
 })();
 </script>
 </body>

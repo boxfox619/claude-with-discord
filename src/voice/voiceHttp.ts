@@ -6,7 +6,8 @@
  * GET /voice/board       아이패드 작업 현황판 화면(빈 껍데기, 열쇠는 ?k= 로 한 번 받아 기기에 저장)
  * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>. boardKey() 참고)
  * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
- * POST /voice/board/cam?kind=armed|snap|clip  외출 모드 중 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
+ * GET /voice/board/away  외출 모드인지 (Bearer <명령 열쇠>. 집이 비었는지라 주소에 남는 현황판 열쇠로는 주지 않는다)
+ * POST /voice/board/cam?kind=alive|snap|clip  외출 모드 중 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
  * POST /voice/away {"on": true|false}  외출 모드 켜고 끄기 (Bearer <VOICE_API_TOKEN>)
  * GET /voice/ca.crt      아이패드에 넣을 홈캠 인증서 (공개 인증서라 열쇠 없이 준다)
  * 카메라는 https 에서만 켜지므로 data/certs 에 인증서가 있으면 같은 화면을 https 로도 연다.
@@ -27,8 +28,8 @@ const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
 const DEFAULT_HTTPS_PORT = 3859;
 const CERT_DIR = resolve(process.cwd(), "data", "certs");
-const CAM_EVENTS: readonly CamEvent[] = ["armed", "snap", "clip"];
-const MAX_CAM_UPLOAD = "12mb";
+const CAM_EVENTS: readonly CamEvent[] = ["alive", "snap", "clip"];
+const MAX_CAM_UPLOAD = "50mb"; // 사파리가 영상 비트레이트를 무시할 때가 있다. 큰 파일은 Mac 에만 남긴다
 const MAX_TEXT_CHARS = 2000;
 const MIN_TOKEN_LENGTH = 24;
 const MAX_HEADER_CHARS = 800; // 한글은 URL 인코딩하면 9배로 커진다
@@ -85,7 +86,7 @@ export function startVoiceHttp(manager: VoiceManager, homeCam: HomeCam, options:
       return;
     }
     res.setHeader("Cache-Control", "no-store");
-    res.json({ ...board, away: homeCam.isAway() });
+    res.json(board);
   });
 
   async function answer(req: express.Request, res: express.Response): Promise<void> {
@@ -125,17 +126,22 @@ export function startVoiceHttp(manager: VoiceManager, homeCam: HomeCam, options:
     express.json({ limit: "20kb" }),
     answer,
   );
+  const requireTalkKey: express.RequestHandler = (req, res, next) => {
+    if (isValidToken(req.header("authorization"), talkKey)) return next();
+    res.status(401).json({ error: "unauthorized" });
+  };
+  app.get("/voice/board/away", requireTalkKey, (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ away: homeCam.isAway() });
+  });
   app.post(
     "/voice/board/cam",
-    (req, res, next) => {
-      if (isValidToken(req.header("authorization"), talkKey)) return next();
-      res.status(401).json({ error: "unauthorized" });
-    },
+    requireTalkKey,
     express.raw({ type: () => true, limit: MAX_CAM_UPLOAD }),
     (req, res) => {
       const kind = CAM_EVENTS.find((event) => event === req.query.kind);
       const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (!kind || (kind !== "armed" && body.length === 0)) {
+      if (!kind || (kind !== "alive" && body.length === 0)) {
         res.status(400).json({ error: "잘못된 요청입니다" });
         return;
       }
