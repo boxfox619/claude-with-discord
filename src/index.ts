@@ -11,6 +11,7 @@ import { startGithubAutofix, stopGithubAutofix } from "./services/githubAutofix.
 import { closeMessageStore } from "./db/messageStore.js";
 import { VoiceManager } from "./voice/voiceManager.js";
 import { startVoiceHttp } from "./voice/voiceHttp.js";
+import { HomeCam } from "./voice/homeCam.js";
 import type { Server } from "http";
 import { loadApiKeys, startTokenAutoRefresh, stopTokenAutoRefresh, startBotTokenManager, stopBotTokenManager, startApiKeyMonitor, stopApiKeyMonitor } from "./services/claudeAuth.js";
 
@@ -88,7 +89,7 @@ client.once("ready", () => {
 });
 
 // 음성 비서 (아이패드 시리 단축어 → HTTP)
-let voiceServer: Server | null = null;
+let voiceServers: Server[] = [];
 client.once("ready", () => {
   const voice = getConfig().voice;
   if (!voice?.enabled) return;
@@ -98,7 +99,14 @@ client.once("ready", () => {
     .then(() => {
       const dispatch = client.channels.cache.get(voice.dispatch_channel_id);
       const guildId = dispatch && "guildId" in dispatch ? dispatch.guildId : undefined;
-      voiceServer = startVoiceHttp(manager, { host: voice.http_host, port: voice.http_port, guildId });
+      const homeCam = new HomeCam(client, voice.dispatch_channel_id);
+      homeCam.listen();
+      voiceServers = startVoiceHttp(manager, homeCam, {
+        host: voice.http_host,
+        port: voice.http_port,
+        httpsPort: voice.https_port,
+        guildId,
+      });
     })
     .catch((err) => console.error("[voice] Failed to start:", err));
 });
@@ -123,7 +131,7 @@ async function shutdown() {
     console.error("Error during graceful shutdown:", err);
   }
 
-  voiceServer?.close();
+  for (const server of voiceServers) server.close();
   stopGithubAutofix();
   stopTokenAutoRefresh();
   stopBotTokenManager();
