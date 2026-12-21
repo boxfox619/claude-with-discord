@@ -83,6 +83,8 @@ export interface VoiceConfig {
   http_host?: string;              // 기본 0.0.0.0 (토큰 필수)
   http_port?: number;              // 기본 3858
   reply_timeout_ms?: number;       // 이 안에 답이 없으면 "맡겨 뒀다"로 먼저 답한다 (기본 50000)
+  https_port?: number;             // 홈캠용 https (기본 3859, data/certs 에 인증서가 있을 때만)
+  home_cam_webhook_id?: string;    // 외출 모드를 켜고 끌 수 있는 웹후크 (아이폰 단축어 자동화)
 }
 
 export interface ChannelDisplayConfig {
