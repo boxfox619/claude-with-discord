@@ -181,8 +181,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var box = document.getElementById("voice");
   // 명령 열쇠는 주소에 두지 않고 기기에 한 번 넣어 둔다 (현황판 열쇠와 따로)
   var TALK_KEY = "voiceTalkKey";
-  // 멀리서 부르면 「클로」「클라우드」로 받아 적을 때가 많다
-  var WAKE = /(클로드|글로드|크로드|클라우드|클로|claude|cloud)( ?야| ?아)?/gi;
+  // 멀리서 부르면 「클로」로만 받아 적을 때가 많다. 클로징·클로버는 빼려고 「클로」는 따로 떨어진 낱말만 받는다
+  var WAKE = /(클로드|글로드|크로드|claude|클로(?= |$))( ?야| ?아)?/gi;
+  var RESUME_WAIT_MS = 800;   // 소리가 막혀 있으면 resume 이 끝나지 않는다. 이만큼만 기다린다
   var SILENCE_MS = 1600;      // 말이 끝났다고 보는 조용한 시간
   var WAIT_COMMAND_MS = 7000; // 「클로드」만 듣고 다음 말을 기다리는 시간
   var ASK_TIMEOUT_MS = 130000;
@@ -274,14 +275,17 @@ export const WORK_BOARD_HTML = `<!doctype html>
     }
     function play(blob) {
       if (!audioCtx) return Promise.reject(new Error("no audio"));
-      return audioCtx.resume()
-        .then(function () { return blob.arrayBuffer(); })
+      var waited = new Promise(function (ok) { setTimeout(ok, RESUME_WAIT_MS); });
+      return Promise.race([audioCtx.resume(), waited])
+        .then(function () {
+          if (audioCtx.state !== "running") { soundReady = false; throw new Error("audio locked"); }
+          return blob.arrayBuffer();
+        })
         .then(function (buf) {
           return new Promise(function (ok, fail) { audioCtx.decodeAudioData(buf, ok, fail); });
         })
         .then(function (decoded) {
           if (busy !== id) return;
-          if (audioCtx.state !== "running") throw new Error("audio locked");
           source = audioCtx.createBufferSource();
           source.buffer = decoded;
           source.connect(audioCtx.destination);
