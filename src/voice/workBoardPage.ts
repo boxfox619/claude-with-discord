@@ -181,7 +181,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var box = document.getElementById("voice");
   // 명령 열쇠는 주소에 두지 않고 기기에 한 번 넣어 둔다 (현황판 열쇠와 따로)
   var TALK_KEY = "voiceTalkKey";
-  var WAKE = /(클로드|글로드|크로드|claude)( ?야| ?아)?/gi;
+  // 멀리서 부르면 「클로」「클라우드」로 받아 적을 때가 많다
+  var WAKE = /(클로드|글로드|크로드|클라우드|클로|claude|cloud)( ?야| ?아)?/gi;
   var SILENCE_MS = 1600;      // 말이 끝났다고 보는 조용한 시간
   var WAIT_COMMAND_MS = 7000; // 「클로드」만 듣고 다음 말을 기다리는 시간
   var ASK_TIMEOUT_MS = 130000;
@@ -190,7 +191,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var QUIET_ERRORS = { "no-speech": 1, "aborted": 1 };
   var away = false; // 외출 중엔 소리를 받지 않는다
   var rec = null, busy = 0, blocked = false, timer = 0, hideTimer = 0, startedAt = 0, retryMs = 300, lastError = "";
-  var player = new Audio(), audioUrl = "";
+  // 아이폰·아이패드는 화면을 한 번 눌러야 소리를 낼 수 있다. 눌러서 깨운 AudioContext 로 답을 튼다
+  var AC = window.AudioContext || window.webkitAudioContext;
+  var audioCtx = AC ? new AC() : null, source = null, soundReady = false;
 
   function setPill(s, text) { pill.dataset.s = s; pill.textContent = text; }
   function show(q, a) {
@@ -200,7 +203,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     box.style.display = q || a ? "block" : "none";
     if (a) hideTimer = setTimeout(function () { show("", ""); }, ANSWER_SHOW_MS);
   }
-  function idle() { setPill("listen", "🎙 「클로드」 하고 부르세요"); }
+  function idle() { setPill("listen", soundReady ? "🎙 「클로드」 하고 부르세요" : "🎙 「클로드」 하고 부르세요 · 🔈 소리는 화면을 한 번 눌러야 나와요"); }
   function talkKey() { return localStorage.getItem(TALK_KEY) || ""; }
   if (!R) { setPill("off", "이 기기는 음성 인식이 안 돼요"); return; }
 
@@ -258,8 +261,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
       if (busy !== id) return;
       busy = 0;
       clearTimeout(watchdog);
-      player.onended = player.onerror = player.onpause = null;
-      if (audioUrl) { URL.revokeObjectURL(audioUrl); audioUrl = ""; }
+      if (source) { source.onended = null; try { source.stop(); } catch (err) {} source = null; }
       idle(); listen();
     }
     function speak(text) {
@@ -269,6 +271,23 @@ export const WORK_BOARD_HTML = `<!doctype html>
       speechSynthesis.speak(u);
       // 소리 재생이 막히면 끝 신호가 안 올 수 있다
       setTimeout(done, Math.min(text.length * 250 + 5000, 90000));
+    }
+    function play(blob) {
+      if (!audioCtx) return Promise.reject(new Error("no audio"));
+      return audioCtx.resume()
+        .then(function () { return blob.arrayBuffer(); })
+        .then(function (buf) {
+          return new Promise(function (ok, fail) { audioCtx.decodeAudioData(buf, ok, fail); });
+        })
+        .then(function (decoded) {
+          if (busy !== id) return;
+          if (audioCtx.state !== "running") throw new Error("audio locked");
+          source = audioCtx.createBufferSource();
+          source.buffer = decoded;
+          source.connect(audioCtx.destination);
+          source.onended = done;
+          source.start(0);
+        });
     }
     if (rec) rec.abort();
     setPill("busy", "생각 중…");
@@ -295,10 +314,11 @@ export const WORK_BOARD_HTML = `<!doctype html>
         show(command, replyText);
         setPill("busy", "답하는 중…");
         if (!audio) return speak(replyText);
-        audioUrl = URL.createObjectURL(audio);
-        player.src = audioUrl;
-        player.onended = player.onerror = player.onpause = done;
-        player.play().catch(function () { player.onended = player.onerror = player.onpause = null; speak(replyText); });
+        return play(audio).catch(function () {
+          if (busy !== id) return;
+          show(command, replyText + "\\n\\n🔈 소리가 막혀 있어요. 화면을 한 번 눌러 주세요.");
+          speak(replyText);
+        });
       })
       .catch(function (e) {
         clearTimeout(askTimer);
@@ -309,9 +329,22 @@ export const WORK_BOARD_HTML = `<!doctype html>
 
   // 한 번 눌러 두면 소리 재생 제한이 풀린다. 열쇠가 없으면 받고, 막혔던 듣기도 다시 켠다
   document.addEventListener("pointerdown", function () {
-    if (!player.src) { player.src = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA="; player.play().catch(function () {}); }
     if (blocked) { blocked = false; listen(); }
   });
+  // 아이패드 사파리는 손을 뗄 때(touchend·click)를 「누름」으로 쳐야 소리를 풀어 준다
+  document.addEventListener("touchend", unlockSound);
+  document.addEventListener("click", unlockSound);
+  function unlockSound() {
+    if (!audioCtx) return;
+    // 눌렀을 때 조용한 소리를 한 번 내야 이후 답을 소리로 낼 수 있다
+    var silent = audioCtx.createBuffer(1, 1, 22050), s = audioCtx.createBufferSource();
+    s.buffer = silent; s.connect(audioCtx.destination); s.start(0);
+    audioCtx.resume().then(function () {
+      if (audioCtx.state !== "running" || soundReady) return;
+      soundReady = true;
+      if (pill.dataset.s === "listen") idle();
+    }).catch(function () {});
+  }
   pill.addEventListener("click", function () {
     if (talkKey()) return;
     var k = (prompt("음성 명령 열쇠를 넣어 주세요") || "").trim();
