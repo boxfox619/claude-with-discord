@@ -37,6 +37,11 @@ const CREDENTIALS_PATH = join(CLAUDE_DIR, ".credentials.json");
 // 쉬는 시간이 끝나면 다시 앞 키부터 쓴다 — 새 키가 충전되면 저절로 돌아온다.
 const KEY_REST_MS = 60 * 60_000;
 const RATE_LIMIT_REST_MS = 15 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+const MAX_REST_MS = 8 * DAY_MS; // 주간 한도가 가장 길다. 이보다 멀면 잘못 읽은 것으로 본다
+const RESET_SLACK_MS = 60_000;
+const SEOUL_OFFSET_MS = 9 * 60 * 60_000;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const KEY_ERRORS = new Set(["authentication_failed", "billing_error", "rate_limit"]);
 const QUOTA_TEXT = /credit balance|billing|usage limit|spend limit|quota|regain access|rate limit|hit your (weekly |daily |5-hour )?limit/i;
 let apiKeys: string[] = [];
@@ -259,9 +264,26 @@ export function isApiKeyProblemText(text: string): boolean {
   return /Invalid API key|credit balance|billing|usage limit|spend limit|quota|regain access|rate limit|hit your (weekly |daily |5-hour )?limit|API Error: (401|402|403|429)/i.test(text);
 }
 
+/**
+ * 「You've hit your weekly limit · resets Dec 26 at 12am (Asia/Seoul)」 에서 풀리는 시각까지 남은 시간.
+ * 확인용 짧은 호출은 한도가 차도 통과해서, 이걸 읽지 않으면 15분마다 첫 요청이 한 번씩 실패한다.
+ */
+export function restUntilReset(detail: string, now = Date.now()): number | null {
+  const m = /resets (?:([A-Z][a-z]{2}) (\d{1,2}),? (?:at )?)?(\d{1,2})(?::(\d{2}))?\s?(am|pm)(?: \(([^)]+)\))?/.exec(detail);
+  if (!m || (m[6] && m[6] !== "Asia/Seoul")) return null;
+  const hour = (Number(m[3]) % 12) + (m[5] === "pm" ? 12 : 0);
+  const seoul = new Date(now + SEOUL_OFFSET_MS);
+  const month = m[1] ? MONTHS.indexOf(m[1]) : seoul.getUTCMonth();
+  if (month < 0) return null;
+  const day = m[2] ? Number(m[2]) : seoul.getUTCDate();
+  let at = Date.UTC(seoul.getUTCFullYear(), month, day, hour, Number(m[4] ?? 0)) - SEOUL_OFFSET_MS;
+  if (at <= now) at = m[1] ? Date.UTC(seoul.getUTCFullYear() + 1, month, day, hour, Number(m[4] ?? 0)) - SEOUL_OFFSET_MS : at + DAY_MS;
+  return at - now <= MAX_REST_MS ? at - now + RESET_SLACK_MS : null;
+}
+
 /** 키를 쉬게 한다. 다른 키나 구독 로그인으로 넘어갈 수 있으면 true. */
 export function markApiKeyResting(key: string, status?: number, detail = ""): boolean {
-  const ms = status === 429 || /rate limit/i.test(detail) ? RATE_LIMIT_REST_MS : KEY_REST_MS;
+  const ms = restUntilReset(detail) ?? (status === 429 || /rate limit/i.test(detail) ? RATE_LIMIT_REST_MS : KEY_REST_MS);
   keyRestUntil.set(key, Date.now() + ms);
   const next = pickCredential();
   const nextSecret = credentialSecret(next);

@@ -73,9 +73,9 @@ export function readWorkBoard(guildId?: string, now = Date.now()): { items: Boar
   if (state?.threads) lastThreads = state.threads;
   const threads = lastThreads;
   if (!threads) return null;
-  const voice = readJson<{ voiceThreadId?: string; tasks?: { threadId?: string }[] }>(VOICE_TASKS);
+  const voice = readJson<{ voiceThreadId?: string; tasks?: { threadId?: string; title?: string }[] }>(VOICE_TASKS);
   const voiceThread = voice?.voiceThreadId;
-  const voiceTasks = new Set((voice?.tasks ?? []).map((t) => t.threadId).filter(Boolean));
+  const voiceTasks = new Map((voice?.tasks ?? []).map((t) => [t.threadId, t.title?.trim()]));
 
   const items: BoardItem[] = [];
   for (const [threadId, t] of Object.entries(threads)) {
@@ -91,7 +91,7 @@ export function readWorkBoard(guildId?: string, now = Date.now()): { items: Boar
       threadId,
       group,
       guess: status === "guess",
-      title: (t.title ?? "").trim() || "(제목 없음)",
+      title: voiceTasks.get(threadId) || (t.title ?? "").trim() || "(제목 없음)", // 음성 비서가 붙인 제목이 원문보다 짧고 분명하다
       line: t.line ?? "",
       decision: t.decision ?? "",
       at: t.at ?? "",

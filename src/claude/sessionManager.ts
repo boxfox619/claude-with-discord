@@ -1,6 +1,6 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { execSync } from "node:child_process";
-import type { PermissionResult, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, Options, PermissionResult, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { type Client, type Message, type ThreadChannel } from "discord.js";
 import type {
   AppConfig,
@@ -27,6 +27,7 @@ import { splitMessage, truncateMessage } from "../discord/utils/messageSplitter.
 import { createEndSessionButton } from "../discord/components/endSessionButton.js";
 import { getMessageStore, type StoredThreadSession } from "../db/messageStore.js";
 import { claimAutoResume, RESTART_CONTINUE_PROMPT, RESUMING_NOTICE, RESUME_STAGGER_MS, VOICE_READY_WAIT_MS, sleep } from "./autoResume.js";
+import { LiveTurn, toUserMessage } from "./liveTurn.js";
 import { createModeSelect, getModeDescription } from "../discord/components/modeButtons.js";
 import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } from "../discord/components/permissionButtons.js";
 import { createQuestionComponents, formatQuestionMessage, type Question } from "../discord/components/questionButtons.js";
@@ -86,10 +87,26 @@ export interface VoiceProfile {
   createMcpServer: () => McpServer;
 }
 
+const WARM_KEEP_MS = 10 * 60_000; // 미리 띄운 비서를 이만큼 안 쓰면 치운다
+const INTERRUPT_NOTE = "-# 새 말이 들어와 여기서 멈췄습니다.";
+
+/** 음성 턴의 구간 기록 (디스코드 전송 같은 우리 쪽 시간과 모델 쪽 시간을 나눠 보려고) */
+interface TurnTiming {
+  sentAt: number;
+  warm: boolean;
+  firstAt?: number;
+  toolSince?: number;
+  toolMs: number;
+  tools: string[];
+}
+
 export type MessageCallback = (threadId: string, role: 'user' | 'assistant' | 'system', content: string, cost?: number) => void;
 
 export class SessionManager {
   private sessions = new Map<string, SessionInfo>();
+  private warm: { turn: LiveTurn; timer: ReturnType<typeof setTimeout> } | null = null;
+  private voiceTurn: LiveTurn | null = null; // 지금 도는 음성 턴
+  private voiceTurnInterrupted = false;
   private isShuttingDown = false;
   private pendingModels = new Map<string, string>(); // threadId -> modelId (before session creation)
   private pendingEfforts = new Map<string, string>(); // threadId -> effort (before session creation)
@@ -422,6 +439,7 @@ export class SessionManager {
       session.model = model;
       this.persistSession(session);
       // If session is already active, update the model via SDK
+      if (this.isVoiceThread(threadId)) this.dropWarm();
       if (session.query) {
         try {
           await session.query.setModel(model);
@@ -540,6 +558,205 @@ export class SessionManager {
     };
   }
 
+  /** 도구 사용 허락을 스레드에 묻는다 */
+  private createPermissionHandler(threadId: string, thread: ThreadChannel): CanUseTool {
+    return async (
+      toolName: string,
+      input: Record<string, unknown>,
+      options: {
+        signal: AbortSignal;
+        suggestions?: import("@anthropic-ai/claude-agent-sdk").PermissionUpdate[];
+        blockedPath?: string;
+        decisionReason?: string;
+        toolUseID: string;
+      }
+    ): Promise<PermissionResult> => {
+      const currentSession = this.sessions.get(threadId);
+      if (!currentSession) {
+        return { behavior: "deny", message: "Session not found" };
+      }
+
+      // Handle AskUserQuestion specially - show question options instead of permission buttons
+      if (isAskUserQuestion(toolName)) {
+        const questions = input.questions as Question[] | undefined;
+        if (questions && questions.length > 0) {
+          // Show first question with its options
+          const firstQuestion = questions[0];
+          const questionMessage = this.formatSingleQuestion(firstQuestion, 0, questions.length);
+          const components = createQuestionComponents(options.toolUseID, 0, firstQuestion);
+
+          await thread.send({
+            content: questionMessage,
+            components,
+          });
+
+          // Create promise that will be resolved by question button interaction
+          return new Promise<PermissionResult>((resolve) => {
+            currentSession.pendingPermission = {
+              toolName,
+              input,
+              toolUseId: options.toolUseID,
+              suggestions: options.suggestions,
+              resolve,
+              isQuestion: true,
+              questions,
+              selectedAnswers: {},
+              currentQuestionIndex: 0,
+            };
+
+            options.signal.addEventListener("abort", () => {
+              if (currentSession.pendingPermission?.toolUseId === options.toolUseID) {
+                currentSession.pendingPermission = undefined;
+                resolve({ behavior: "deny", message: "Request was aborted" });
+              }
+            });
+          });
+        }
+      }
+
+      // Send permission request message with buttons
+      const permissionMessage = truncateMessage(formatPermissionRequest(toolName, input, options.decisionReason));
+      await thread.send({
+        content: permissionMessage,
+        components: [createPermissionButtons(options.toolUseID)],
+      });
+
+      // Create promise that will be resolved by button interaction
+      return new Promise<PermissionResult>((resolve) => {
+        currentSession.pendingPermission = {
+          toolName,
+          input,
+          toolUseId: options.toolUseID,
+          suggestions: options.suggestions,
+          resolve,
+        };
+
+        // Handle abort signal
+        options.signal.addEventListener("abort", () => {
+          if (currentSession.pendingPermission?.toolUseId === options.toolUseID) {
+            currentSession.pendingPermission = undefined;
+            resolve({ behavior: "deny", message: "Request was aborted" });
+          }
+        });
+      });
+    };
+  }
+
+  private turnOptions({ threadId, projectPath, session, credential, abortController, thread }: {
+    threadId: string;
+    projectPath: string;
+    session: SessionInfo | undefined;
+    credential: ReturnType<typeof pickCredential>;
+    abortController: AbortController;
+    thread: ThreadChannel;
+  }): Options {
+    const isVoice = this.isVoiceThread(threadId);
+    const mcpServers = session
+      ? this.mcpServersFor(threadId, session)
+      : isVoice && this.voiceProfile
+        ? { voice: { type: "sdk" as const, name: "voice", instance: this.voiceProfile.createMcpServer() } }
+        : undefined;
+    const model = session?.model ?? this.pendingModels.get(threadId) ?? (isVoice ? this.voiceProfile?.model : undefined);
+    const effort = session?.effort ?? this.pendingEfforts.get(threadId);
+    return {
+      cwd: projectPath,
+      permissionMode: this.config.permission_mode,
+      systemPrompt: this.systemPromptFor(session, threadId),
+      settingSources: ["user", "project"],
+      maxTurns: this.config.max_turns,
+      maxBudgetUsd: this.config.max_budget_usd,
+      abortController,
+      canUseTool: this.createPermissionHandler(threadId, thread),
+      allowedTools: isVoice ? ["mcp__subsession__*", "mcp__voice__*"] : ["mcp__subsession__*"],
+      ...(mcpServers ? { mcpServers } : {}),
+      env: this.queryEnv(credential, threadId),
+      ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
+      ...(session?.sessionId ? { resume: session.sessionId } : {}),
+      ...(model ? { model } : {}),
+      // CLI 는 xhigh 를 지원하지만 SDK 타입(EffortLevel)에는 아직 없어 캐스팅한다.
+      ...(effort ? { effort: effort as "high" } : {}),
+    };
+  }
+
+  // ───────────── 음성 비서: 미리 띄우기와 끊기 ─────────────
+
+  /** 이 값이 같을 때만 미리 띄운 것을 그대로 쓴다 */
+  private warmKey(session: SessionInfo | undefined, credential: ReturnType<typeof pickCredential>): string {
+    return JSON.stringify([session?.sessionId, session && this.modelFor(session), session?.effort, session?.projectPath, credentialSecret(credential)]);
+  }
+
+  private takeVoiceTurn(options: Options, key: string): LiveTurn {
+    const warm = this.warm?.turn;
+    if (warm?.isUsable && warm.key === key && !options.abortController?.signal.aborted) {
+      clearTimeout(this.warm!.timer);
+      this.warm = null;
+      return warm;
+    }
+    this.dropWarm();
+    return new LiveTurn(options, key);
+  }
+
+  private dropWarm(): void {
+    if (!this.warm) return;
+    clearTimeout(this.warm.timer);
+    this.warm.turn.close();
+    this.warm = null;
+  }
+
+  /** 다음 말을 바로 받을 수 있게 비서를 미리 띄운다. 이미 떠 있으면 그대로 두고 치우는 시각만 미룬다 */
+  prewarmVoice(thread: ThreadChannel): void {
+    const session = this.sessions.get(thread.id);
+    if (!this.isVoiceThread(thread.id) || !session?.sessionId || session.isProcessing || session.abortController.signal.aborted) return;
+    const credential = pickCredential(true);
+    if (!credential || this.shouldCompactBeforeTurn(session)) return;
+    const key = this.warmKey(session, credential);
+    const timer = setTimeout(() => this.dropWarm(), WARM_KEEP_MS);
+    if (this.warm?.turn.isUsable && this.warm.turn.key === key) {
+      clearTimeout(this.warm.timer);
+      this.warm = { ...this.warm, timer };
+      return;
+    }
+    this.dropWarm();
+    const { threadId, projectPath, abortController } = session;
+    try {
+      const options = this.turnOptions({ threadId, projectPath, session, credential, abortController, thread });
+      this.warm = { turn: new LiveTurn(options, key), timer };
+    } catch (err) {
+      clearTimeout(timer); // 미리 띄우지 못해도 다음 말에서 새로 띄우면 된다
+      console.error("[voice] prewarm failed:", err);
+    }
+  }
+
+  /** 음성 비서가 하던 답을 멈춘다. 대화 기록과 이미 한 일은 남는다 */
+  async interruptVoice(): Promise<void> {
+    if (!this.voiceTurn) return;
+    this.voiceTurnInterrupted = true;
+    await this.voiceTurn.query.interrupt().catch((err) => console.error("[voice] interrupt failed:", err));
+  }
+
+  private noteTiming(timing: TurnTiming, message: { type: string; message?: unknown }): void {
+    if (message.type !== "assistant" && message.type !== "user") return;
+    const content = (message.message as { content?: unknown } | undefined)?.content;
+    const blocks: { type?: string; name?: string }[] = Array.isArray(content) ? content : [];
+    if (message.type === "assistant") {
+      timing.firstAt ??= Date.now();
+      const names = blocks.filter((b) => b.type === "tool_use").map((b) => (b.name ?? "?").replace("mcp__voice__", ""));
+      if (names.length === 0) return;
+      timing.tools.push(...names);
+      timing.toolSince ??= Date.now();
+    } else if (timing.toolSince && blocks.some((b) => b.type === "tool_result")) {
+      timing.toolMs += Date.now() - timing.toolSince;
+      timing.toolSince = undefined;
+    }
+  }
+
+  private logTiming(timing: TurnTiming): void {
+    const total = Date.now() - timing.sentAt;
+    const first = timing.firstAt ? timing.firstAt - timing.sentAt : total;
+    const tools = timing.tools.length ? ` (${timing.tools.join(",")})` : "";
+    console.log(`[voice] turn: ${timing.warm ? "warm" : "cold"} first=${first}ms tools=${timing.toolMs}ms${tools} model=${Math.max(0, total - first - timing.toolMs)}ms total=${total}ms`);
+  }
+
   /** 캐시가 식었고 대화가 크면, 큰 대화를 통째로 다시 쓰기 전에 먼저 요약한다 */
   private shouldCompactBeforeTurn(session: SessionInfo): boolean {
     const minTokens = this.config.idle_compact_min_tokens ?? 120_000;
@@ -558,6 +775,7 @@ export class SessionManager {
     session: SessionInfo,
     credential: ReturnType<typeof pickCredential>,
   ): Promise<{ ok: boolean; preTokens?: number; error?: string }> {
+    if (this.isVoiceThread(session.threadId)) this.dropWarm(); // 요약하기 전 대화를 물고 떠 있다
     let compacted = false;
     let preTokens: number | undefined;
     let error: string | undefined;
@@ -777,6 +995,7 @@ export class SessionManager {
       const displayMessage = fileCount > 0
         ? `${userMessage} [+${fileCount} file(s)]`
         : userMessage;
+      if (isVoice) this.voiceTurnInterrupted = false;
       this.emitMessage(threadId, 'user', displayMessage);
 
       const abortController = session?.abortController ?? new AbortController();
@@ -874,97 +1093,6 @@ export class SessionManager {
 
       const finalPrompt = buildPrompt();
 
-      const canUseTool = async (
-        toolName: string,
-        input: Record<string, unknown>,
-        options: {
-          signal: AbortSignal;
-          suggestions?: import("@anthropic-ai/claude-agent-sdk").PermissionUpdate[];
-          blockedPath?: string;
-          decisionReason?: string;
-          toolUseID: string;
-        }
-      ): Promise<PermissionResult> => {
-        const currentSession = this.sessions.get(threadId);
-        if (!currentSession) {
-          return { behavior: "deny", message: "Session not found" };
-        }
-
-        // Handle AskUserQuestion specially - show question options instead of permission buttons
-        if (isAskUserQuestion(toolName)) {
-          const questions = input.questions as Question[] | undefined;
-          if (questions && questions.length > 0) {
-            // Show first question with its options
-            const firstQuestion = questions[0];
-            const questionMessage = this.formatSingleQuestion(firstQuestion, 0, questions.length);
-            const components = createQuestionComponents(options.toolUseID, 0, firstQuestion);
-
-            await thread.send({
-              content: questionMessage,
-              components,
-            });
-
-            // Create promise that will be resolved by question button interaction
-            return new Promise<PermissionResult>((resolve) => {
-              currentSession.pendingPermission = {
-                toolName,
-                input,
-                toolUseId: options.toolUseID,
-                suggestions: options.suggestions,
-                resolve,
-                isQuestion: true,
-                questions,
-                selectedAnswers: {},
-                currentQuestionIndex: 0,
-              };
-
-              options.signal.addEventListener("abort", () => {
-                if (currentSession.pendingPermission?.toolUseId === options.toolUseID) {
-                  currentSession.pendingPermission = undefined;
-                  resolve({ behavior: "deny", message: "Request was aborted" });
-                }
-              });
-            });
-          }
-        }
-
-        // Send permission request message with buttons
-        const permissionMessage = truncateMessage(formatPermissionRequest(toolName, input, options.decisionReason));
-        await thread.send({
-          content: permissionMessage,
-          components: [createPermissionButtons(options.toolUseID)],
-        });
-
-        // Create promise that will be resolved by button interaction
-        return new Promise<PermissionResult>((resolve) => {
-          currentSession.pendingPermission = {
-            toolName,
-            input,
-            toolUseId: options.toolUseID,
-            suggestions: options.suggestions,
-            resolve,
-          };
-
-          // Handle abort signal
-          options.signal.addEventListener("abort", () => {
-            if (currentSession.pendingPermission?.toolUseId === options.toolUseID) {
-              currentSession.pendingPermission = undefined;
-              resolve({ behavior: "deny", message: "Request was aborted" });
-            }
-          });
-        });
-      };
-
-      // Build MCP servers config if session exists (for subsession tools)
-      const mcpServersConfig = session
-        ? this.mcpServersFor(threadId, session)
-        : isVoice && this.voiceProfile
-          ? { voice: { type: 'sdk' as const, name: 'voice', instance: this.voiceProfile.createMcpServer() } }
-          : undefined;
-
-      // 서브세션인 경우 커스텀 시스템 프롬프트 추가
-      const systemPromptConfig = this.systemPromptFor(session, threadId);
-
       // 쉬는 사이 캐시가 식었고 대화가 크면 먼저 요약한다 (키 전환·인증 재시도로 다시 들어온 경우는 건너뛴다)
       if (session && keyRetries === 0 && !authRetried && this.shouldCompactBeforeTurn(session)) {
         const before = session.contextTokens!;
@@ -978,31 +1106,14 @@ export class SessionManager {
         }
       }
 
-      const response = query({
-        prompt: finalPrompt,
-        options: {
-          cwd: projectPath,
-          permissionMode: this.config.permission_mode,
-          systemPrompt: systemPromptConfig,
-          settingSources: ["user", "project"],
-          maxTurns: this.config.max_turns,
-          maxBudgetUsd: this.config.max_budget_usd,
-          abortController,
-          canUseTool,
-          allowedTools: isVoice ? ['mcp__subsession__*', 'mcp__voice__*'] : ['mcp__subsession__*'],
-          ...(mcpServersConfig ? { mcpServers: mcpServersConfig } : {}),
-          env: this.queryEnv(credential, threadId),
-          ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
-          ...(session?.sessionId ? { resume: session.sessionId } : {}),
-          ...(session?.model || this.pendingModels.get(threadId) || isVoice
-            ? { model: session?.model ?? this.pendingModels.get(threadId) ?? this.voiceProfile?.model }
-            : {}),
-          // CLI 는 xhigh 를 지원하지만 SDK 타입(EffortLevel)에는 아직 없어 캐스팅한다.
-          ...(session?.effort || this.pendingEfforts.get(threadId)
-            ? { effort: (session?.effort ?? this.pendingEfforts.get(threadId)) as "high" }
-            : {}),
-        },
-      });
+      const options = this.turnOptions({ threadId, projectPath, session, credential, abortController, thread });
+      const live = isVoice ? this.takeVoiceTurn(options, this.warmKey(session, credential)) : null;
+      const timing: TurnTiming = { sentAt: Date.now(), warm: live ? live.startedAt < Date.now() - 50 : false, toolMs: 0, tools: [] };
+      if (live) {
+        this.voiceTurn = live;
+        for await (const message of typeof finalPrompt === "string" ? [toUserMessage(finalPrompt, session?.sessionId)] : finalPrompt) live.send(message);
+      }
+      const response: Query = live?.query ?? query({ prompt: finalPrompt, options });
 
       // Keep typing indicator alive
       const typingInterval = setInterval(() => {
@@ -1013,6 +1124,8 @@ export class SessionManager {
 
       try {
         for await (const message of response) {
+          if (live) this.noteTiming(timing, message);
+          if (message.type === "result") live?.end();
           if (message.type === "system" && message.subtype === "init") {
             // First message: capture session ID
 
@@ -1042,9 +1155,12 @@ export class SessionManager {
                 this.persistSession(session);
               }
 
-              response.setMcpServers(this.mcpServersFor(threadId, session)).catch((err) => {
-                console.error(`Failed to set MCP servers for thread ${threadId}:`, err);
-              });
+              // 음성 턴은 띄울 때 이미 같은 도구를 넣었다. 다시 넣으면 붙는 시간만 더 든다
+              if (!live) {
+                response.setMcpServers(this.mcpServersFor(threadId, session)).catch((err) => {
+                  console.error(`Failed to set MCP servers for thread ${threadId}:`, err);
+                });
+              }
             } else {
               // 메인 세션인 경우: 새 세션 생성
               // Apply pending model if set before session creation
@@ -1150,7 +1266,9 @@ export class SessionManager {
 
               // 작업 세션은 글로만 답한다. 음성은 아이패드 음성 세션(/voice/ask)만 만든다
               for (const chunk of chunks) {
-                await thread.send(chunk);
+                const sent = thread.send(chunk);
+                if (live) sent.catch((err) => console.error("[voice] Discord send failed:", err)); // 디스코드를 기다리느라 답이 늦지 않게
+                else await sent;
               }
             }
           }
@@ -1159,6 +1277,13 @@ export class SessionManager {
             const r = message as any;
             if (apiKey && (keyProblem || (r.is_error && isApiKeyProblem(undefined, r.api_error_status, String(r.result ?? ""))))) {
               keyProblem = { status: r.api_error_status, detail: keyProblem?.detail || String(r.result ?? "") };
+              continue;
+            }
+            if (live) this.logTiming(timing);
+            if (live && this.voiceTurnInterrupted) {
+              this.emitMessage(threadId, 'system', INTERRUPT_NOTE);
+              thread.send(INTERRUPT_NOTE).catch(() => {});
+              this.setReaction(userDiscordMessage, "✋");
               continue;
             }
             // 되살린 세션의 대화 기록이 없으면 아래 catch 에서 새 세션으로 다시 보낸다 — 오류 카드는 생략
@@ -1195,13 +1320,14 @@ export class SessionManager {
       }
 
       // 키 문제로 끝났으면 다음 키로 이어간다. 넘어갈 키가 없으면 원래 오류를 보여준다
-      if (keyProblem) {
+      if (keyProblem && !(isVoice && this.voiceTurnInterrupted)) {
         if (await switchApiKey()) return;
         await thread.send(`*Claude API error: ${keyProblem.detail.slice(0, 1800)}*`).catch(() => {});
         this.setReaction(userDiscordMessage, "❌");
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
+      if (isVoice && this.voiceTurnInterrupted) return; // 끊은 턴은 오류로 끝나는 것이 정상이다
 
       // SDK 는 오류 결과 뒤에 "Claude Code returned an error result: ..." 를 던진다 — 키 문제면 다음 키로
       if (apiKey && !errMsg.includes("aborted") && (keyProblem || isApiKeyProblemText(errMsg))) {
@@ -1260,6 +1386,10 @@ export class SessionManager {
         session.query = null;
         session.lastTurnEndedAt = Date.now();
         this.markSessionIdle(session);
+        if (isVoice) {
+          this.voiceTurn = null;
+          if (session.messageQueue.length === 0) this.prewarmVoice(thread);
+        }
 
         // Process next queued message. This is the sole queue processor.
         // processNextQueuedMessage calls sendMessage synchronously (up to the first

@@ -86,6 +86,8 @@ export interface VoiceConfig {
   https_port?: number;             // 홈캠용 https (기본 3859, data/certs 에 인증서가 있을 때만)
   night_start?: string;            // 야간 모드가 저절로 켜지는 시각 "HH:MM" (한국 시간, 기본 00:00)
   night_end?: string;              // 꺼지는 시각 (기본 07:00). 시작과 같으면 저절로 켜지지 않는다
+  board_rotate_seconds?: number;   // 현황판이 다음 화면으로 넘어가는 간격 (기본 9초)
+  talk_seconds?: number;           // 답한 뒤 다시 부르지 않아도 듣고 있는 시간 (기본 25초)
   home_cam_webhook_id?: string;    // 외출 모드를 켜고 끌 수 있는 웹후크 (아이폰 단축어 자동화)
 }
 
