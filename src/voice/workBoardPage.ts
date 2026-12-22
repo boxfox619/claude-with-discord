@@ -195,6 +195,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   // 위스퍼는 덜 끝난 말에도 마침표를 찍어서 부호 대신 말끝을 본다
   var CLOSED = /([?]|줘|해|봐|까|야|니|냐|요|다|지|어|아|라|래|돼)[.!]?$/;
   var MAX_COMMAND_MS = 30000;   // 이어 붙인 명령은 이 길이를 넘으면 그대로 보낸다
+  var MAX_QUEUE = 5;            // 받아 적기가 늦을 때 쌓아 둘 조각 수. 넘으면 오래된 것부터 버린다
   var UNDER_VOICE = 0.15;       // 말소리의 이 비율보다 작은 소리는 쉬는 것으로 본다 (주변 소음을 말로 알고 끝을 못 찾지 않게)
   var MAX_SEG_MS = 8000;
   var CARRY_MS = 2000;          // 길어서 끊은 조각의 끝을 다음 조각 앞에 다시 붙인다 (끊긴 자리에 걸친 말을 살리려고)
@@ -359,7 +360,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
       pre.carry = CARRY_MS;
     }
     resetSeg();
-    if (enough) { queue.push(done); if (queue.length > 2 && !pending) queue.shift(); pump(); }
+    if (enough) { queue.push(done); if (queue.length > MAX_QUEUE && !pending) queue.shift(); pump(); }
     idle();
   }
   function shrink(x, rate) {
@@ -399,8 +400,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
     // 말을 시작한 때가 기다리는 시간 안이었으면 이어 말한 것으로 본다 (긴 말은 끝날 때 이미 시간이 지나 있다)
     var item = queue.shift(), before = pending;
     // 보내기를 미뤄 둔 명령이 있으면 그 뒤에 이어 붙여 통째로 다시 받아 적는다
-    if (before) { item = join(before.item, item); while (queue.length) item = join(item, queue.shift()); }
-    var follow = before ? before.follow : Date.now() < followUntil + item.ms + 1500 ? 1 : 0;
+    if (before) { item = join(before.item, item); while (queue.length && item.ms < MAX_COMMAND_MS) item = join(item, queue.shift()); }
+    // 명령을 이미 알아들은 뒤에는 이어 붙인 소리에서 「클로드」를 놓쳐도 명령으로 받는다
+    var follow = before && (before.command || before.follow) ? 1 : !before && Date.now() < followUntil + item.ms + 1500 ? 1 : 0;
     var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, HEAR_TIMEOUT_MS), sentGen = gen;
     sending = true;
     fetch("/voice/board/hear?follow=" + follow, {
@@ -422,9 +424,10 @@ export const WORK_BOARD_HTML = `<!doctype html>
         if (document.visibilityState !== "visible" || sentGen !== gen) return idle();
         if (before || d.command || (d.wake && item.cut)) {
           var command = d.command || (before ? before.command : "");
-          // 이어진 소리에 새 말이 없었으면(TV·잡음) 더 기다리지 않는다
-          var same = !!before && !!command && plain(command) === plain(before.command);
-          pending = { item: item, follow: follow, command: command, open: !CLOSED.test(command), now: same || item.ms >= MAX_COMMAND_MS };
+          // 이어진 소리에 새 말이 없었으면(기침·잡음) 원래 말이 끝난 때부터 센다. 그런 소리가 길게 이어지거나 되풀이되면 더 기다리지 않는다
+          var same = before && command && plain(command) === plain(before.command) ? before.same + 1 : 0;
+          if (same) item.voiceEnd = before.item.voiceEnd;
+          pending = { item: item, follow: follow, command: command, open: !CLOSED.test(command), same: same, quiet: d.quiet, now: (same > 1 && !speaking && !voicedRun && !queue.length) || (same && item.cut) || item.ms >= MAX_COMMAND_MS };
           if (command) show(command, "");
           idle();
           return settle();
@@ -434,7 +437,10 @@ export const WORK_BOARD_HTML = `<!doctype html>
       })
       .catch(function (e) {
         clearTimeout(limit);
-        sending = false; queue = []; dropPending();
+        sending = false;
+        // 뒷말을 받아 적지 못했어도 앞서 알아들은 명령은 보낸다. 아직 말하는 중이면 그 소리까지 붙여 다시 받아 적는다
+        if (before && before.command && !away && sentGen === gen) { pending = before; pending.item = item; pending.now = item.ms >= MAX_COMMAND_MS; return settle(); }
+        queue = []; dropPending();
         hearError = e.message && e.message.indexOf("🎙") === 0 ? e.message : "🎙 Mac 에 연결되지 않아요";
         setPill("off", hearError);
         setTimeout(idle, 5000);
@@ -462,7 +468,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     dropPending();
     if (!ready.command) { waitMore(); return idle(); }
     followUntil = 0; queue = []; resetSeg();
-    beep(880);
+    if (!ready.quiet) beep(880);
     ask(ready.command, { end: ready.item.voiceEnd, heard: Date.now() });
   }
   function waitMore() {
@@ -624,7 +630,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
       .then(function (d) {
         if (d) setNight(d.night);
         if (!d || busy) return;
-        if (d.build && d.build !== BUILD && sessionStorage.getItem("boardBuild") !== d.build) {
+        if (d.build && d.build !== BUILD && !pending && !sending && Date.now() > followUntil && sessionStorage.getItem("boardBuild") !== d.build) {
           sessionStorage.setItem("boardBuild", d.build);
           return location.reload();
         }

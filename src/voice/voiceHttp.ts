@@ -182,13 +182,13 @@ export function startVoiceHttp(
     try {
       const quick = await quickReply(text, req.path === "/voice/board/ask");
       const result = quick === null ? await manager.ask(text) : { reply: quick, timedOut: false, elapsedMs: 0 };
-      if (req.query.format === "json") {
-        res.json(result);
-        return;
-      }
       // 답을 만드는 사이에 밤이 됐거나 비서가 야간 모드를 바꿨을 수 있어 소리를 만들기 직전에 본다
       const nightNow = night.status();
       res.setHeader("X-Night", encodeURIComponent(JSON.stringify(nightNow)));
+      if (req.query.format === "json") {
+        res.json({ ...result, quiet: nightNow.on });
+        return;
+      }
       if (nightNow.on) {
         if (req.query.parts === "1") {
           res.json({ reply: result.reply, quiet: true });
@@ -353,7 +353,8 @@ export function startVoiceHttp(
   });
 
   const hearing = new Hearing();
-  let testSound: { id: number; parts: Buffer[]; volume: number } | null = null;
+  let testSound: { id: number; parts: Buffer[]; volume: number; force: boolean } | null = null;
+  const playableTest = () => (testSound && Date.now() - testSound.id < TEST_SOUND_MS && (testSound.force || !night.status().on) ? testSound : null);
   app.post(
     "/voice/board/hear",
     requireTalkKey,
@@ -371,7 +372,7 @@ export function startVoiceHttp(
             res.status(429).json({ error: "받아 적기가 밀려 있습니다" });
             return;
           }
-          res.json({ heard: heard.text, wake: heard.wake, command: heard.command, night: night.status() });
+          res.json({ heard: heard.text, wake: heard.wake, command: heard.command, quiet: parseNightCommand(heard.command) === true, night: night.status() });
         })
         .catch((err) => {
           console.error("[voice] hear failed:", err instanceof Error ? err.message : err);
@@ -381,13 +382,12 @@ export function startVoiceHttp(
   );
   app.post("/voice/board/status", requireTalkKey, express.json({ limit: "5kb" }), (req, res) => {
     if (req.body && typeof req.body === "object" && !Array.isArray(req.body)) hearing.report(req.body);
-    const fresh = testSound && Date.now() - testSound.id < TEST_SOUND_MS;
+    const test = playableTest();
     const base = { build: BOARD_BUILD, night: night.status() };
-    res.json(fresh && testSound ? { ...base, test: testSound.id, parts: testSound.parts.length, volume: testSound.volume } : { ...base, test: 0 });
+    res.json(test ? { ...base, test: test.id, parts: test.parts.length, volume: test.volume } : { ...base, test: 0 });
   });
   app.get("/voice/board/test.mp3", requireTalkKey, (req, res) => {
-    const fresh = testSound && Date.now() - testSound.id < TEST_SOUND_MS;
-    const part = fresh ? testSound?.parts[Number(req.query.part) || 0] : undefined;
+    const part = playableTest()?.parts[Number(req.query.part) || 0];
     if (!part) {
       res.status(404).json({ error: "not found" });
       return;
@@ -431,7 +431,7 @@ export function startVoiceHttp(
           res.status(503).json({ error: "소리를 만들지 못했습니다" });
           return;
         }
-        testSound = { id: Date.now(), parts: parts as Buffer[], volume };
+        testSound = { id: Date.now(), parts: parts as Buffer[], volume, force: req.query.force === "1" };
         res.json({ test: testSound.id });
       })
       .catch((err) => {
@@ -447,7 +447,7 @@ export function startVoiceHttp(
       return;
     }
     const volume = Math.min(Math.max(Number(req.query.volume) || 1, 0.01), 2);
-    testSound = { id: Date.now(), parts: [req.body], volume };
+    testSound = { id: Date.now(), parts: [req.body], volume, force: req.query.force === "1" };
     res.json({ test: testSound.id });
   });
   app.post("/voice/away", (req, res) => {

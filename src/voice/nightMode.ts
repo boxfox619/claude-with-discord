@@ -39,12 +39,12 @@ function formatClock(ms: number): string {
   return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 }
 
+// 끝 글자가 짧아 「꺼」는 「거」, 「켜」는 「커」, 「모드」는 「모두」로 받아 적힐 때가 있어 함께 받는다
 // 말 전체가 전환 명령일 때만 받는다 (「야간 모드 기능 고쳐 줘」 같은 일감은 음성 비서에게 넘긴다)
-const NAME = "(?:야간|밤|취침|수면)\\s*모드\\s*(?:를|을|로|는)?\\s*(?:좀\\s*)?";
-const ON_COMMAND = new RegExp(
-  `^(?:${NAME}(?:켜|켜\\s*줘|켜\\s*줄래|시작|시작해|시작해\\s*줘|해|해\\s*줘|바꿔|바꿔\\s*줘|전환|전환해|전환해\\s*줘)|(?:좀\\s*)?조용히\\s*(?:좀\\s*)?(?:해|해\\s*줘|해라|해\\s*줄래|있어|하자))(?:요)?$`,
-);
-const OFF_COMMAND = new RegExp(`^${NAME}(?:꺼|꺼\\s*줘|꺼\\s*줄래|끄기|꺼라|끝|끝내|해제|해제해|해제해\\s*줘|종료|종료해|종료해\\s*줘)(?:요)?$`);
+const PLEASE = "(?:\\s*(?:줘|줄래|주세요|주십시오))?";
+const NAME = "(?:야간|밤|취침|수면)\\s*모[드두도]\\s*(?:를|을|로|는)?\\s*(?:좀\\s*)?";
+const ON_COMMAND = new RegExp(`^(?:${NAME}(?:켜|커|시작|시작해|해|바꿔|전환|전환해)|(?:좀\\s*)?조용히\\s*(?:좀\\s*)?(?:해|해라|있어|하자))${PLEASE}(?:요)?$`);
+const OFF_COMMAND = new RegExp(`^${NAME}(?:꺼|거|끄기|꺼라|끝|끝내|해제|해제해|종료|종료해)${PLEASE}(?:요)?$`);
 
 /** 켜라는 말이면 true, 끄라는 말이면 false, 아니면 null */
 export function parseNightCommand(text: string): boolean | null {
