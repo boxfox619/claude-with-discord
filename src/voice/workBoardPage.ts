@@ -198,6 +198,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var TEST_GAP_MS = 2500;       // 점검 소리 토막 사이
   var STALL_MS = 6000;          // 이만큼 소리가 안 들어오면 마이크를 다시 켠다
   var MIC_RETRY_MS = 15000;
+  var DEAD_MS = 20000;          // 소리가 이만큼 완전히 0 이면 다른 앱이 마이크를 쥔 것으로 보고 다시 잡는다
   var HEAR_TIMEOUT_MS = 25000;  // 받아 적기 답이 이만큼 안 오면 버리고 다시 듣는다
   var ASK_TIMEOUT_MS = 130000;
   var BUSY_LIMIT_MS = 240000;   // 무슨 일이 있어도 이 시간 뒤엔 다시 듣는다
@@ -207,7 +208,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var away = false, busy = 0, seq = 0, hideTimer = 0, followTimer = 0;
   var ctx = null, stream = null, nodes = [], starting = false, lastFrameAt = 0, micError = "", hearError = "";
   var floor = 0.002, voicedRun = 0, speaking = false, seg = [], segMs = 0, voicedMs = 0, silenceMs = 0, segLevel = 0, pre = [], preMs = 0;
-  var gateUntil = 0, followUntil = 0, queue = [], sending = false, sent = 0, lastHeard = "", peak = 0, playPeak = 0, played = 0, source = null, testSeen = 0;
+  var gateUntil = 0, followUntil = 0, deadMs = 0, queue = [], sending = false, sent = 0, lastHeard = "", peak = 0, playPeak = 0, played = 0, source = null, testSeen = 0;
 
   function setPill(s, text) { pill.dataset.s = s; pill.textContent = text; }
   function show(q, a) {
@@ -227,6 +228,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     if (!talkKey()) return setPill("off", "🎙 눌러서 열쇠 넣기");
     if (micError) return setPill("off", micError);
     if (!live() || !ctx) return setPill("off", "🎙 마이크 켜는 중");
+    if (deadMs >= DEAD_MS) return setPill("off", "🎙 다른 앱이 마이크를 쓰고 있어요");
     if (ctx.state !== "running") return setPill("off", "🎙 화면을 한 번 눌러 주세요");
     if (Date.now() < followUntil) return setPill("hear", "말씀하세요");
     setPill("listen", "🎙 「클로드」 하고 부르세요");
@@ -287,6 +289,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
     for (i = 0; i < n; i++) sum += x[i] * x[i];
     var level = Math.sqrt(sum / n), ms = n / ctx.sampleRate * 1000, now = Date.now();
     lastFrameAt = now;
+    // 다른 앱이나 사파리 탭이 마이크를 쥐고 있으면 오류 없이 0 만 들어온다
+    deadMs = level < 0.000001 ? deadMs + ms : 0;
     if (level > peak) peak = level;
     if (source && level > playPeak) playPeak = level;
     if (busy || away || now < gateUntil) { if (speaking) resetSeg(); return; }
@@ -491,7 +495,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     var body = {
       build: BUILD, state: pill.dataset.s, ctx: ctx ? ctx.state : "none", mic: live(), rate: ctx ? ctx.sampleRate : 0,
       floor: Math.round(floor * 100000) / 100000, peak: Math.round(peak * 100000) / 100000, sent: sent, heard: lastHeard,
-      error: micError || hearError, app: !!navigator.standalone, mic_set: micSet(), played: played, play_peak: Math.round(playPeak * 100000) / 100000
+      error: micError || hearError || (deadMs >= DEAD_MS ? "마이크 소리 없음" : ""), app: !!navigator.standalone, mic_set: micSet(), played: played, play_peak: Math.round(playPeak * 100000) / 100000
     };
     peak = 0;
     fetch("/voice/board/status", {
@@ -530,7 +534,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
     if (away || busy || !talkKey() || document.visibilityState !== "visible") return;
     if (!live()) return start();
     if (ctx && ctx.state !== "running") return wakeSound();
-    if (Date.now() - lastFrameAt > STALL_MS) { stop(); start(); }
+    if (Date.now() - lastFrameAt > STALL_MS) { stop(); return start(); }
+    if (deadMs >= DEAD_MS) { idle(); stop(); deadMs = DEAD_MS; start(); }
+    else if (pill.dataset.s === "off") idle();
   }, STATUS_MS);
 
   // 소리가 막혀 있거나 마이크가 꺼져 있으면 화면을 한 번 눌러 푼다
