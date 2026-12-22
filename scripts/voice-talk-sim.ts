@@ -1,7 +1,7 @@
 /**
  * 현황판에서 주고받는 흐름(이어 말하기·끼어들기·대화 모드·「그만」·화면 고정)을 아이패드 없이 확인한다. 말소리는 edge-tts 로 만들어 둔 16kHz 모노 WAV 를 쓴다.
  *   npx tsx scripts/voice-talk-sim.ts <소리 폴더> [시나리오 이름]...
- * 폴더에 ask·more·cut·next·end·view·tv(사용자 말, s_ 를 앞에 붙임)와 r16.wav(긴 답), s_short.wav(짧은 답)가 있어야 한다.
+ * 폴더에 ask·more·cut·next·end·view·tv·wake(사용자 말, s_ 를 앞에 붙임)와 r16.wav(긴 답), s_short.wav(짧은 답)가 있어야 한다.
  */
 import { readFileSync } from "fs";
 import { join } from "path";
@@ -42,6 +42,8 @@ const SCENES: Record<string, Scene> = {
   시간지나면안듣기: { seconds: 55, say: [[1, "ask"], [45, "next"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" },
   화면고정: { seconds: 40, say: [[1, "ask"], [17, "view"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" && has(e, "화면:view") },
   답중그만: { seconds: 35, say: [[1, "ask"], [22, "end"]], reply: () => longReply(2500), check: (e) => kinds(e) === "ask" && has(e, "stop") && e.filter((x) => x.type === "play").length === 1 },
+  답중계속TV소리: { seconds: 75, say: [[1, "ask"], ...Array.from({ length: 15 }, (_, i): [number, string, number] => [14 + i * 4, "tv", 0.3])], reply: () => longReply(2500), check: (e) => kinds(e) === "ask" && e.filter((x) => x.type === "play").length <= 3 && has(e, "stop") },
+  부르기만하고잡음: { seconds: 45, say: [[1, "wake"], ...Array.from({ length: 5 }, (_, i): [number, string, number] => [8 + i * 4, "tv", 0.25])], reply: () => null, check: (e) => kinds(e) === "" && has(e, "화면:done") },
   작은TV소리: { seconds: 40, say: [[1, "ask"], [17, "tv", 0.2]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" },
 };
 

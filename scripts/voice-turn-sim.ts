@@ -1,8 +1,9 @@
 /**
  * 음성 턴 점검: 디스코드 없이 실제 CLI 로 「첫 답 → 미리 띄운 답 → 도중에 끊기 → 이어서 답」을 돌려 본다.
- *   npx tsx scripts/voice-turn-sim.ts   (약 40초, 짧은 답 네 번 값이 든다)
+ *   npx tsx scripts/voice-turn-sim.ts   (약 45초, 짧은 답 네 번 값이 든다)
  */
 import "../src/env.js";
+import { execSync } from "child_process";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ThreadChannel } from "discord.js";
 import { loadConfig } from "../src/config.js";
@@ -54,6 +55,11 @@ await turn("바다에 대한 이야기를 열 문단으로 길게 써 줘.", 250
 await turn("방금 뭐 하다 끊겼지? 짧게.");
 await turn("일 더하기 일은?", 0);
 await turn("이 더하기 이는? 숫자만.");
+// 미리 띄워 둔 CLI 가 기다리는 사이 죽어도 답이 와야 한다
+await sleep(3000);
+for (const pid of execSync(`pgrep -P ${process.pid}`).toString().split("\n").filter(Boolean)) try { process.kill(Number(pid), "SIGKILL"); } catch { /* pgrep 자신 */ }
+await sleep(500);
+await turn("삼 더하기 삼은? 숫자만.");
 console.log("--- posts\n" + posts.map((p) => p.slice(0, 120)).join("\n"));
 await sessions.gracefulShutdown?.();
 process.exit(0);

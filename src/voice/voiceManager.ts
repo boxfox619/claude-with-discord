@@ -33,6 +33,7 @@ const STOP_WAIT_MS = 10_000;
 const STOP_RETRY_MS = 1_500;
 const MAX_CUT_TEXTS = 3;
 const CUT_TEXT_KEEP_MS = 60_000;
+const UNHEARD_KEEP_MS = 15_000;
 const ANNOUNCE_CHARS = 300;
 const MAX_INPUT_CHARS = 2000;
 const BUSY_REPLY = "앞 일을 아직 정리하고 있어요. 잠시 뒤에 다시 말해 주세요.";
@@ -76,6 +77,7 @@ export class VoiceManager {
   private askChain: Promise<unknown> = Promise.resolve();
   private turns: AskTurn[] = [];
   private cutTexts: { text: string; at: number }[] = []; // 답을 끊고 새로 말해서, 다음 말과 합칠 앞말
+  private unheard: { text: string; at: number } | null = null; // 방금 답을 만든 말. 소리가 나가기 전에 이어 말하면 합친다
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -133,13 +135,23 @@ export class VoiceManager {
   cancel(keep: boolean): void {
     const open = this.turns.filter((t) => !t.cancelled);
     if (!keep) this.cutTexts = [];
-    if (open.length === 0) return;
+    if (open.length === 0) {
+      // 글은 다 만들었지만 소리를 만들던 중이라 사용자는 답을 듣지 못했다
+      if (keep && this.unheard && Date.now() - this.unheard.at < UNHEARD_KEEP_MS) this.cutTexts = [...this.cutTexts, this.unheard].slice(-MAX_CUT_TEXTS);
+      this.unheard = null;
+      return;
+    }
     if (keep) this.cutTexts = [...this.cutTexts, ...open.map((t) => ({ text: t.text, at: Date.now() }))].slice(-MAX_CUT_TEXTS);
     open.forEach((t) => {
       t.cancelled = true;
       t.resolve(null);
     });
     console.log(`[voice] cancelled ${open.length} turn(s)${keep ? ", merging into the next" : ""}`);
+  }
+
+  /** 방금 만든 답을 화면으로 보냈다 */
+  markDelivered(): void {
+    this.unheard = null;
   }
 
   /** 「클로드」가 들렸다. 뒤따르는 말이 확정되기 전에 비서를 띄워 둔다 */
@@ -182,6 +194,7 @@ export class VoiceManager {
     if (this.pendingAsk === pending) this.pendingAsk = null;
     if (turn.cancelled) {
       await this.stopTurn(thread.id);
+      this.scheduleIdleCompact(thread);
       return cancelled();
     }
     const timedOut = result === undefined;
@@ -192,6 +205,7 @@ export class VoiceManager {
     const reply = timedOut ? TIMEOUT_REPLY : spoken || "답을 받지 못했어요. 디스코드를 확인해 주세요.";
     const contextTokens = this.sessions.getSession(thread.id)?.contextTokens;
     const elapsedMs = Date.now() - startedAt;
+    this.unheard = { text: turn.text, at: Date.now() };
     console.log(`[voice] reply in ${elapsedMs}ms (timedOut=${timedOut}, context=${contextTokens ?? "?"} tokens)`);
     return { reply, timedOut, elapsedMs, contextTokens };
   }

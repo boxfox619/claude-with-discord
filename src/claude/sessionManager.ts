@@ -729,8 +729,8 @@ export class SessionManager {
 
   /** 음성 비서가 하던 답을 멈춘다. 대화 기록과 이미 한 일은 남는다 */
   async interruptVoice(): Promise<void> {
+    this.voiceTurnInterrupted = true; // 아직 앞 대화를 요약하는 중이면 턴이 없다. 요약이 끝난 뒤 이 표시를 보고 그만둔다
     if (!this.voiceTurn) return;
-    this.voiceTurnInterrupted = true;
     await this.voiceTurn.query.interrupt().catch((err) => console.error("[voice] interrupt failed:", err));
   }
 
@@ -985,6 +985,7 @@ export class SessionManager {
       return true;
     };
 
+    let warmTiming: TurnTiming | undefined;
     try {
       // Fire-and-forget: sendTyping can hang on archived threads / rate-limit queues.
       // The typingInterval below re-issues it every 8s anyway.
@@ -1105,11 +1106,16 @@ export class SessionManager {
           return;
         }
       }
+      if (isVoice && this.voiceTurnInterrupted) {
+        this.setReaction(userDiscordMessage, "✋");
+        return;
+      }
 
       const options = this.turnOptions({ threadId, projectPath, session, credential, abortController, thread });
       const live = isVoice ? this.takeVoiceTurn(options, this.warmKey(session, credential)) : null;
       const timing: TurnTiming = { sentAt: Date.now(), warm: live ? live.startedAt < Date.now() - 50 : false, toolMs: 0, tools: [] };
       if (live) {
+        warmTiming = timing;
         this.voiceTurn = live;
         for await (const message of typeof finalPrompt === "string" ? [toUserMessage(finalPrompt, session?.sessionId)] : finalPrompt) live.send(message);
       }
@@ -1333,6 +1339,16 @@ export class SessionManager {
       if (apiKey && !errMsg.includes("aborted") && (keyProblem || isApiKeyProblemText(errMsg))) {
         keyProblem ??= { detail: errMsg };
         if (await switchApiKey()) return;
+      }
+      // 미리 띄워 둔 것이 기다리는 사이 죽었으면 새로 띄워 한 번 다시 보낸다 (새로 띄운 것은 warm 이 아니라 되풀이되지 않는다)
+      if (session && warmTiming?.warm && !warmTiming.firstAt && !session.abortController.signal.aborted && /exited|terminated|closed|EPIPE|not ready/i.test(errMsg)) {
+        console.warn(`[voice] warm CLI was dead (${errMsg.slice(0, 120)}) — starting a new one`);
+        session.isProcessing = false;
+        session.query = null;
+        this.voiceTurn = null;
+        handedOff = true;
+        await this.sendMessage(threadId, channelId, projectPath, userMessage, thread, images, pendingImages, audioTranscriptions, userDiscordMessage, authRetried, keyRetries);
+        return;
       }
       // 되살린 세션의 대화 기록이 없으면(로컬에서 지웠거나 다른 기기) 새 세션으로 다시 보낸다
       if (session && errMsg.includes("No conversation found")) {

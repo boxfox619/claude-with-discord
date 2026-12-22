@@ -40,6 +40,7 @@ const RATE_LIMIT_REST_MS = 15 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 const MAX_REST_MS = 8 * DAY_MS; // 주간 한도가 가장 길다. 이보다 멀면 잘못 읽은 것으로 본다
 const RESET_SLACK_MS = 60_000;
+const JUST_RESET_MS = 10 * 60_000;
 const SEOUL_OFFSET_MS = 9 * 60 * 60_000;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const KEY_ERRORS = new Set(["authentication_failed", "billing_error", "rate_limit"]);
@@ -269,6 +270,8 @@ export function isApiKeyProblemText(text: string): boolean {
  * 확인용 짧은 호출은 한도가 차도 통과해서, 이걸 읽지 않으면 15분마다 첫 요청이 한 번씩 실패한다.
  */
 export function restUntilReset(detail: string, now = Date.now()): number | null {
+  // 모델 하나만 막힌 한도로 다른 모델까지 며칠 쉬게 하지 않는다
+  if (/\b(opus|sonnet|haiku|fable)\b[^·]*limit/i.test(detail)) return null;
   const m = /resets (?:([A-Z][a-z]{2}) (\d{1,2}),? (?:at )?)?(\d{1,2})(?::(\d{2}))?\s?(am|pm)(?: \(([^)]+)\))?/.exec(detail);
   if (!m || (m[6] && m[6] !== "Asia/Seoul")) return null;
   const hour = (Number(m[3]) % 12) + (m[5] === "pm" ? 12 : 0);
@@ -277,6 +280,7 @@ export function restUntilReset(detail: string, now = Date.now()): number | null 
   if (month < 0) return null;
   const day = m[2] ? Number(m[2]) : seoul.getUTCDate();
   let at = Date.UTC(seoul.getUTCFullYear(), month, day, hour, Number(m[4] ?? 0)) - SEOUL_OFFSET_MS;
+  if (at <= now && now - at < JUST_RESET_MS) return RESET_SLACK_MS; // 방금 풀렸다. 하루를 더하지 않는다
   if (at <= now) at = m[1] ? Date.UTC(seoul.getUTCFullYear() + 1, month, day, hour, Number(m[4] ?? 0)) - SEOUL_OFFSET_MS : at + DAY_MS;
   return at - now <= MAX_REST_MS ? at - now + RESET_SLACK_MS : null;
 }

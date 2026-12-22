@@ -121,7 +121,7 @@ interface VoiceHttpOptions {
 }
 
 export function startVoiceHttp(
-  manager: Pick<VoiceManager, "ask" | "cancel" | "warmUp">,
+  manager: Pick<VoiceManager, "ask" | "cancel" | "warmUp" | "markDelivered">,
   homeCam: Pick<HomeCam, "isAway" | "receive" | "setAway" | "quietMs" | "isWatched" | "view" | "status" | "clips" | "clipPath">,
   night: Pick<NightMode, "status" | "set">,
   options: VoiceHttpOptions,
@@ -214,6 +214,7 @@ export function startVoiceHttp(
       // 답을 만드는 사이에 밤이 됐거나 비서가 야간 모드를 바꿨을 수 있어 소리를 만들기 직전에 본다
       const nightNow = night.status();
       res.setHeader("X-Night", encodeURIComponent(JSON.stringify(nightNow)));
+      if (nightNow.on || req.query.format === "json") manager.markDelivered();
       if (req.query.format === "json") {
         res.json({ ...result, quiet: nightNow.on });
         return;
@@ -251,6 +252,7 @@ export function startVoiceHttp(
         res.setHeader("X-Reply-Parts", String(pieces.length));
       }
       res.send(audio);
+      if (!req.destroyed && !res.destroyed) manager.markDelivered();
     } catch (err) {
       console.error("[voice] ask failed:", err);
       res.status(500).json({ error: "처리하지 못했습니다" });

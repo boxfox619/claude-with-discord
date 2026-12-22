@@ -43,6 +43,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   var BARGE_MS = 250;           // 답하는 중에 말소리가 이만큼 이어지면 답을 멈추고 듣는다
   var HOLD_CHECK_MS = 300;
   var HOLD_MAX_MS = 12000;      // 답을 멈춘 채 알아들은 말이 없으면 이만큼 뒤에 이어 읽는다 (TV 소리에 멈춰 있지 않게)
+  var MAX_MISSES = 2;           // 나에게 한 말이 아닌 소리에 이만큼 멈췄으면 그 답은 소리만으로 멈추지 않는다
   var REWIND_S = 0.3;           // 이어 읽을 때 조금 앞에서부터
   var SAME_AS_REPLY = 0.6;      // 들은 말이 읽던 답과 이만큼 겹치면 스피커 소리를 되들은 것이다
   var FAR_VOICE = 0.35;         // 부름 없이 들린 말이 부른 목소리의 이 비율보다 작으면 옆 사람이나 TV 로 본다
@@ -197,7 +198,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (voiced) { voicedMs += ms; silenceMs = 0; } else silenceMs += ms;
     if (!source) stage.level(Math.log(level / (steady || floor) + 1) / 6);
     if (own) during = true;
-    if (turn && source && voicedMs >= BARGE_MS) turn.hold(); // 답하는 중에 말하면 바로 멈추고 듣는다
+    if (turn && source && !turn.deaf && voicedMs >= BARGE_MS) turn.hold(); // 답하는 중에 말하면 바로 멈추고 듣는다
     if (silenceMs < END_SILENCE_MS && segMs < MAX_SEG_MS) return;
     var done = { chunks: seg, ms: segMs, voiceEnd: now - silenceMs, voice: voice, top: segTop, during: during, cut: segMs >= MAX_SEG_MS && silenceMs < END_SILENCE_MS }, enough = voicedMs >= MIN_VOICED_MS;
     if (done.cut) {
@@ -299,6 +300,8 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
         if (d.wake && item.top) callVoice = callVoice ? (callVoice + item.top) / 2 : item.top;
         // 부름 없이 멀리서 작게 들린 말은 나에게 한 말이 아니다
         if (!before && !d.wake && item.top < callVoice * FAR_VOICE) { idle(); return pump(); }
+        // 주변에 말소리가 이어지는 동안(TV)에는 답을 끊으려면 이름을 부르거나 「그만」이라고 해야 한다
+        if (!before && turn && turn.deaf && !d.wake && !d.end) { idle(); return pump(); }
         if (before || d.command || d.end || (d.wake && item.cut)) {
           var command = d.command || (before ? before.command : "");
           // 이어진 소리에 새 말이 없었으면(기침·잡음) 원래 말이 끝난 때부터 센다. 그런 소리가 길게 이어지거나 되풀이되면 더 기다리지 않는다
@@ -356,16 +359,19 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (!ready.quiet) beep(880);
     ask(ready.command, { end: ready.item.voiceEnd, heard: Date.now() });
   }
+  // 부르기만 하고 말이 없으면 안내를 거둔다. 아직 듣는 중이면 다시 보되, 주변 소리가 이어져도 끝없이 기다리지는 않는다
+  function closeWait() {
+    if (busy) return;
+    if (pending || ((speaking || sending) && Date.now() < followUntil + MAX_SEG_MS)) { followTimer = setTimeout(closeWait, HOLD_CHECK_MS); return; }
+    stage.done(0);
+    idle();
+  }
   function waitMore() {
     followUntil = Date.now() + FOLLOW_MS;
     if (!speaking && !voicedRun) beep(660); // 이미 이어 말하고 있으면 소리를 내지 않는다 (소리 내는 동안은 듣지 않아 첫머리가 잘린다)
     stage.listen("말씀하세요");
     clearTimeout(followTimer);
-    followTimer = setTimeout(function () {
-      if (busy || pending || speaking || sending || Date.now() < followUntil) return;
-      stage.done(0);
-      idle();
-    }, FOLLOW_MS + 200);
+    followTimer = setTimeout(closeWait, FOLLOW_MS + 200);
   }
   function beep(hz) {
     if (night || !ctx || ctx.state !== "running") return;
@@ -399,8 +405,8 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     busy = id;
     var ctl = new AbortController(), endTimer = 0, askTimer = 0, holdTimer = 0;
     var watchdog = setTimeout(function () { finish(); }, BUSY_LIMIT_MS);
-    var lines = [], replyId = "", parts = 1, rest = [], at = 0, playing = null, held = null, heldAt = 0;
-    var me = turn = { answered: false, text: "", hold: hold, kill: kill, mute: mute };
+    var lines = [], replyId = "", parts = 1, rest = [], at = 0, playing = null, held = null, heldAt = 0, misses = 0;
+    var me = turn = { answered: false, deaf: false, text: "", hold: hold, kill: kill, mute: mute };
 
     function silence() {
       if (window.speechSynthesis) speechSynthesis.cancel();
@@ -433,7 +439,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
       idle();
     }
     function mute() { readOnly(me.text); }
-    function isHearing() { return (speaking && voicedMs >= BARGE_MS) || !!pending || sending || queue.length > 0; }
+    function isHearing() { return me.deaf ? !!pending : (speaking && voicedMs >= BARGE_MS) || !!pending || sending || queue.length > 0; }
     // 사용자가 말하는 것 같으면 답을 멈춰 둔다. 나에게 한 말이 아니었으면 멈춘 곳에서 이어 읽는다
     function hold() {
       if (busy !== id || !playing || held) return;
@@ -449,12 +455,16 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     }
     function checkHeld() {
       if (busy !== id || !held) return;
-      var quiet = !speaking && !pending && !sending && !queue.length;
-      if (quiet || (Date.now() - heldAt > HOLD_MAX_MS && !pending)) { var h = held; held = null; return start(h.decoded, h.k, h.from); }
+      var quiet = me.deaf ? !pending : !speaking && !pending && !sending && !queue.length;
+      var tooLong = !pending && Date.now() - heldAt > HOLD_MAX_MS;
+      // 주변 소리가 그치지 않으면(TV) 이 답은 소리만으로 다시 멈추지 않는다. 나에게 한 말로 받아 적혔을 때만 멈춘다
+      if (tooLong || (quiet && ++misses >= MAX_MISSES)) me.deaf = true;
+      if (quiet || tooLong) { var h = held; held = null; return start(h.decoded, h.k, h.from); }
       holdTimer = setTimeout(checkHeld, HOLD_CHECK_MS);
     }
 
     function speak(text) {
+      if (busy !== id) return;
       if (night || !window.speechSynthesis || !text) return readOnly(text);
       var u = new SpeechSynthesisUtterance(text), ms = Math.min(text.length * 250 + 5000, 90000);
       u.lang = "ko-KR"; u.onend = finish; u.onerror = function () { readOnly(text); };
