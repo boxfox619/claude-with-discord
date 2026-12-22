@@ -21,7 +21,7 @@ export class LiveTurn {
     this.query.initializationResult().catch(() => { this.dead = true; });
   }
 
-  /** SDK 는 CLI 가 죽거나 닫히면 받은 신호를 스스로 취소한다. 세션 것을 그대로 주면 대화 전체가 끝난 것이 되므로 따로 만들어 잇는다 */
+  /** SDK 는 CLI 가 죽으면 받은 신호를 스스로 취소한다. 세션 것을 그대로 주면 대화 전체가 끝난 것이 되므로 따로 만들어 잇는다 */
   private ownAbort(parent?: AbortController): AbortController {
     const own = new AbortController();
     if (!parent) return own;
@@ -52,12 +52,17 @@ export class LiveTurn {
 
   /** 결과를 받은 뒤 부른다. 입력이 닫혀야 CLI 가 끝난다 */
   end(): void {
-    this.unlink();
     this.finish();
+  }
+
+  /** 답을 다 받은 뒤 부른다. 세션이 끝날 때까지 이 턴이 메모리에 남지 않게 한다 */
+  release(): void {
+    this.unlink();
   }
 
   /** 쓰지 않을 것을 치운다 */
   close(): void {
+    this.unlink();
     this.used = true;
     this.deliver(null);
     this.finish();

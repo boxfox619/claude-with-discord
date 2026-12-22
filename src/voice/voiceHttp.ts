@@ -237,6 +237,7 @@ export function startVoiceHttp(
       console.log(`[voice] tts first ${Date.now() - ttsStartedAt}ms (${result.reply.length}자, ${pieces.length}토막)`);
       if (!audio) {
         res.json(result);
+        if (!res.destroyed) manager.markDelivered();
         return;
       }
       res.setHeader("Content-Type", "audio/mpeg");
@@ -252,7 +253,7 @@ export function startVoiceHttp(
         res.setHeader("X-Reply-Parts", String(pieces.length));
       }
       res.send(audio);
-      if (!req.destroyed && !res.destroyed) manager.markDelivered();
+      if (!res.destroyed) manager.markDelivered();
     } catch (err) {
       console.error("[voice] ask failed:", err);
       res.status(500).json({ error: "처리하지 못했습니다" });

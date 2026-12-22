@@ -200,7 +200,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (own) during = true;
     if (turn && source && !turn.deaf && voicedMs >= BARGE_MS) turn.hold(); // 답하는 중에 말하면 바로 멈추고 듣는다
     if (silenceMs < END_SILENCE_MS && segMs < MAX_SEG_MS) return;
-    var done = { chunks: seg, ms: segMs, voiceEnd: now - silenceMs, voice: voice, top: segTop, during: during, cut: segMs >= MAX_SEG_MS && silenceMs < END_SILENCE_MS }, enough = voicedMs >= MIN_VOICED_MS;
+    var done = { chunks: seg, ms: segMs, voiceEnd: now - silenceMs, voice: voice, top: segTop, during: during, deaf: !!turn && turn.deaf, cut: segMs >= MAX_SEG_MS && silenceMs < END_SILENCE_MS }, enough = voicedMs >= MIN_VOICED_MS;
     if (done.cut) {
       // 끊이지 않는 소리(TV)는 길이로 끊되, 끝부분을 다음 조각 앞에 다시 붙인다
       pre = []; preMs = 0;
@@ -301,7 +301,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
         // 부름 없이 멀리서 작게 들린 말은 나에게 한 말이 아니다
         if (!before && !d.wake && item.top < callVoice * FAR_VOICE) { idle(); return pump(); }
         // 주변에 말소리가 이어지는 동안(TV)에는 답을 끊으려면 이름을 부르거나 「그만」이라고 해야 한다
-        if (!before && turn && turn.deaf && !d.wake && !d.end) { idle(); return pump(); }
+        if (!before && item.deaf && !d.wake && !d.end) { idle(); return pump(); }
         if (before || d.command || d.end || (d.wake && item.cut)) {
           var command = d.command || (before ? before.command : "");
           // 이어진 소리에 새 말이 없었으면(기침·잡음) 원래 말이 끝난 때부터 센다. 그런 소리가 길게 이어지거나 되풀이되면 더 기다리지 않는다
@@ -332,7 +332,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     var lastNo = first.chunks[first.chunks.length - 1].no, joined = first.chunks.slice(), len = 0, k;
     for (k = 0; k < next.chunks.length; k++) if (next.chunks[k].no > lastNo) joined.push(next.chunks[k]);
     for (k = 0; k < joined.length; k++) len += joined[k].length;
-    return { chunks: joined, ms: len / RATE * 1000, voiceEnd: next.voiceEnd, voice: Math.max(first.voice, next.voice), top: Math.max(first.top, next.top), during: first.during || next.during, cut: next.cut };
+    return { chunks: joined, ms: len / RATE * 1000, voiceEnd: next.voiceEnd, voice: Math.max(first.voice, next.voice), top: Math.max(first.top, next.top), during: first.during || next.during, deaf: first.deaf && next.deaf, cut: next.cut };
   }
   function plain(text) { return text.replace(/[\s,.?!~]/g, ""); }
   function dropPending() { pending = null; clearTimeout(pendingTimer); }

@@ -1323,6 +1323,7 @@ export class SessionManager {
         }
       } finally {
         clearInterval(typingInterval);
+        live?.release();
       }
 
       // 키 문제로 끝났으면 다음 키로 이어간다. 넘어갈 키가 없으면 원래 오류를 보여준다
