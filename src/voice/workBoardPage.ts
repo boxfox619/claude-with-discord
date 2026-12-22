@@ -70,7 +70,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   #voice { display: none; padding: 18px 0 16px; border-bottom: 1px solid var(--line); }
   #voice .q { color: var(--sub); font-size: 17px; }
   #voice .a { font-size: 21px; font-weight: 600; margin-top: 6px; max-height: 30vh; overflow-y: auto; white-space: pre-wrap; }
-  #cam-box { display: none; position: fixed; right: 28px; bottom: 28px; width: 240px; }
+  #cam-box { display: none; position: fixed; right: 20px; bottom: 20px; width: 240px; padding: 10px 12px 12px; border-radius: 18px; background: var(--bg); }
   body.away #cam-box { display: block; }
   #cam { width: 100%; border-radius: 12px; background: #000; opacity: 0.85; transform: scaleX(-1); }
   #home { display: block; width: 100%; margin-top: 10px; padding: 14px; border: 0; border-radius: 12px; background: #1f3b63; color: #cfe3ff; font: inherit; font-size: 17px; font-weight: 600; }

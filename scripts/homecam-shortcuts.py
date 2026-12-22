@@ -4,6 +4,7 @@
 받는 주소는 /voice/shortcut/leave.shortcut?k=<내려받기 열쇠> (workBoard.ts shortcutKey)"""
 import os
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -38,6 +39,9 @@ with tempfile.TemporaryDirectory() as tmp:
         raw = os.path.join(tmp, f"{name}.shortcut")
         with open(raw, "wb") as f:
             plistlib.dump(workflow(url, content), f, fmt=plistlib.FMT_BINARY)
+        # shortcuts 는 외장 디스크(/Volumes)에 바로 쓰지 못해 임시 폴더에 서명하고 옮긴다
+        signed = os.path.join(tmp, f"{name}-signed.shortcut")
         # shortcuts 는 정상일 때도 경고를 stderr 로 쏟는다. 실패는 종료 코드로 본다
-        subprocess.run(["shortcuts", "sign", "--mode", "anyone", "--input", raw, "--output", os.path.join(OUT, f"{name}.shortcut")], check=True, stderr=subprocess.DEVNULL, timeout=60)
+        subprocess.run(["shortcuts", "sign", "--mode", "anyone", "--input", raw, "--output", signed], check=True, stderr=subprocess.DEVNULL, timeout=60)
+        shutil.move(signed, os.path.join(OUT, f"{name}.shortcut"))
 print("만들었습니다:", os.path.realpath(OUT))
