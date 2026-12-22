@@ -7,8 +7,13 @@
  * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>. boardKey() 참고)
  * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
  * GET /voice/board/away  외출 모드인지 (Bearer <명령 열쇠>. 집이 비었는지라 주소에 남는 현황판 열쇠로는 주지 않는다)
+ * POST /voice/board/hear?follow=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command"}
+ * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
+ * GET /voice/board/test.mp3  점검 소리 (아이패드 스피커로 틀어 마이크로 다시 듣게 한다)
  * POST /voice/board/cam?kind=alive|snap|clip  외출 모드 중 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
  * POST /voice/away {"on": true|false}  외출 모드 켜고 끄기 (Bearer <VOICE_API_TOKEN>)
+ * GET /voice/hearing       최근에 들은 말과 아이패드 듣기 상태 (Bearer <VOICE_API_TOKEN>)
+ * POST /voice/hearing/test {"text", "volume"?}  아이패드가 스피커로 틀 점검 소리를 만든다 (Bearer <VOICE_API_TOKEN>)
  * GET /voice/ca.crt      아이패드에 넣을 홈캠 인증서 (공개 인증서라 열쇠 없이 준다)
  * 카메라는 https 에서만 켜지므로 data/certs 에 인증서가 있으면 같은 화면을 https 로도 연다.
  */
@@ -17,12 +22,13 @@ import type { Server } from "http";
 import { createServer as createHttpsServer } from "https";
 import { existsSync, readFileSync } from "fs";
 import { resolve } from "path";
-import { timingSafeEqual } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
 import { boardKey, boardTalkKey, readWorkBoard } from "./workBoard.js";
 import { WORK_BOARD_HTML } from "./workBoardPage.js";
 import type { CamEvent, HomeCam } from "./homeCam.js";
+import { Hearing, isUsableWav } from "./hear.js";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
@@ -30,6 +36,13 @@ const DEFAULT_HTTPS_PORT = 3859;
 const CERT_DIR = resolve(process.cwd(), "data", "certs");
 const CAM_EVENTS: readonly CamEvent[] = ["alive", "snap", "clip"];
 const MAX_CAM_UPLOAD = "50mb"; // 사파리가 영상 비트레이트를 무시할 때가 있다. 큰 파일은 Mac 에만 남긴다
+const MAX_HEAR_UPLOAD = "1mb"; // 말 조각은 길어야 12초(약 400KB)
+const TEST_SOUND_MS = 30_000; // 점검 소리는 만든 뒤 이 시간 안에 화면이 가져가야 튼다
+const MAX_TEST_CHARS = 200;
+const MAX_TEST_PARTS = 4;
+// 화면이 바뀌면 값이 달라져 열려 있던 아이패드 화면이 스스로 새로 받는다
+const BOARD_BUILD = createHash("sha1").update(WORK_BOARD_HTML).digest("hex").slice(0, 10);
+const BOARD_HTML = WORK_BOARD_HTML.replace("__BUILD__", BOARD_BUILD);
 const MAX_TEXT_CHARS = 2000;
 const MIN_TOKEN_LENGTH = 24;
 const MAX_HEADER_CHARS = 800; // 한글은 URL 인코딩하면 9배로 커진다
@@ -47,7 +60,11 @@ interface VoiceHttpOptions {
   guildId?: string;
 }
 
-export function startVoiceHttp(manager: VoiceManager, homeCam: HomeCam, options: VoiceHttpOptions): Server[] {
+export function startVoiceHttp(
+  manager: Pick<VoiceManager, "ask">,
+  homeCam: Pick<HomeCam, "isAway" | "receive" | "setAway">,
+  options: VoiceHttpOptions,
+): Server[] {
   const token = process.env.VOICE_API_TOKEN?.trim();
   if (!token || token.length < MIN_TOKEN_LENGTH) {
     console.warn("[voice] VOICE_API_TOKEN 이 없거나 너무 짧아 음성 HTTP 를 켜지 않습니다.");
@@ -70,7 +87,7 @@ export function startVoiceHttp(manager: VoiceManager, homeCam: HomeCam, options:
   app.get("/voice/board", (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Referrer-Policy", "no-referrer");
-    res.type("html").send(WORK_BOARD_HTML);
+    res.type("html").send(BOARD_HTML);
   });
 
   // 현황판 열쇠: 아이패드 홈 화면 앱 주소(?k=)에 들어가는 열쇠라 음성 열쇠(단축어용)와 나눈다
@@ -155,6 +172,48 @@ export function startVoiceHttp(manager: VoiceManager, homeCam: HomeCam, options:
     },
   );
 
+  const hearing = new Hearing();
+  let testSound: { id: number; parts: Buffer[]; volume: number } | null = null;
+  app.post(
+    "/voice/board/hear",
+    requireTalkKey,
+    express.raw({ type: () => true, limit: MAX_HEAR_UPLOAD }),
+    (req, res) => {
+      const wav = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!isUsableWav(wav)) {
+        res.status(400).json({ error: "말소리 조각이 아닙니다" });
+        return;
+      }
+      hearing
+        .hear(wav, req.query.follow === "1")
+        .then((heard) => {
+          if (!heard) {
+            res.status(429).json({ error: "받아 적기가 밀려 있습니다" });
+            return;
+          }
+          res.json({ heard: heard.text, wake: heard.wake, command: heard.command });
+        })
+        .catch((err) => {
+          console.error("[voice] hear failed:", err instanceof Error ? err.message : err);
+          res.status(503).json({ error: "받아 적지 못했습니다" });
+        });
+    },
+  );
+  app.post("/voice/board/status", requireTalkKey, express.json({ limit: "5kb" }), (req, res) => {
+    if (req.body && typeof req.body === "object" && !Array.isArray(req.body)) hearing.report(req.body);
+    const fresh = testSound && Date.now() - testSound.id < TEST_SOUND_MS;
+    res.json(fresh && testSound ? { build: BOARD_BUILD, test: testSound.id, parts: testSound.parts.length, volume: testSound.volume } : { build: BOARD_BUILD, test: 0 });
+  });
+  app.get("/voice/board/test.mp3", requireTalkKey, (req, res) => {
+    const part = testSound?.parts[Number(req.query.part) || 0];
+    if (!part) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.type("audio/mpeg").send(part);
+  });
+
   // 본문을 읽기 전에 토큰부터 본다
   app.use((req, res, next) => {
     if (isValidToken(req.header("authorization"), token)) return next();
@@ -163,16 +222,33 @@ export function startVoiceHttp(manager: VoiceManager, homeCam: HomeCam, options:
   app.use(express.json({ limit: "20kb" }));
 
   app.post("/voice/ask", answer);
-  app.post("/voice/away", (req, res) => {
-    if (typeof req.body?.on !== "boolean") {
-      res.status(400).json({ error: "on 은 true 나 false 여야 합니다" });
+  app.get("/voice/hearing", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ build: BOARD_BUILD, ...hearing.snapshot() });
+  });
+  app.post("/voice/hearing/test", (req, res) => {
+    // "클로드 | 지금 몇 시야" 처럼 | 로 나누면 토막 사이를 띄워 튼다
+    const texts = (typeof req.body?.text === "string" ? req.body.text : "")
+      .split("|")
+      .map((part: string) => part.trim())
+      .filter(Boolean);
+    if (texts.length === 0 || texts.length > MAX_TEST_PARTS || texts.some((part: string) => part.length > MAX_TEST_CHARS)) {
+      res.status(400).json({ error: "text 가 비었거나 너무 깁니다" });
       return;
     }
-    homeCam
-      .setAway(req.body.on, "단축어")
-      .then(() => res.json({ away: homeCam.isAway() }))
+    // volume 을 낮추면 멀리서 부르는 것처럼 작게 튼다
+    const volume = typeof req.body?.volume === "number" ? Math.min(Math.max(req.body.volume, 0.01), 2) : 1;
+    Promise.all(texts.map((part: string) => generateAudio(part)))
+      .then((parts) => {
+        if (parts.some((part) => !part)) {
+          res.status(503).json({ error: "소리를 만들지 못했습니다" });
+          return;
+        }
+        testSound = { id: Date.now(), parts: parts as Buffer[], volume };
+        res.json({ test: testSound.id });
+      })
       .catch((err) => {
-        console.error("[homecam] away failed:", err);
+        console.error("[voice] test sound failed:", err instanceof Error ? err.message : err);
         res.status(500).json({ error: "처리하지 못했습니다" });
       });
   });

@@ -26,6 +26,18 @@ module.exports = {
         PATH: "/Users/boxfox/.local/bin:/Users/boxfox/.nvm/versions/node/v20.10.0/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
       },
     },
+    {
+      // 아이패드 음성 비서가 보낸 말소리를 받아 적는 위스퍼 서버 (src/voice/hear.ts 가 부른다). 이 Mac 안에서만 연다
+      name: "whisper-stt",
+      script: "/opt/homebrew/bin/whisper-server",
+      interpreter: "none",
+      args: "-m /Users/boxfox/models/whisper/ggml-large-v3-turbo-q5_0.bin -l ko --host 127.0.0.1 --port 3860 -t 6",
+      cwd: "/Users/boxfox/models/whisper",
+      autorestart: true,
+      watch: false,
+      min_uptime: "5s",
+      restart_delay: 5000,
+    },
   ],
   deploy: {
     production: {

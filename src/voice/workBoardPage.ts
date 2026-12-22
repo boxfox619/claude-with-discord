@@ -1,6 +1,7 @@
 /**
  * 아이패드 홈 화면에 붙여 두는 작업 현황판 화면. 데이터는 /voice/board.json 에서 받는다.
- * 화면이 켜져 있는 동안 늘 듣다가 「클로드」 다음 말을 /voice/board/ask 로 보내고 답을 읽어 준다.
+ * 화면이 켜져 있는 동안 마이크 소리를 말 단위로 잘라 /voice/board/hear 로 보내 받아 적고(hear.ts),
+ * 「클로드」 다음 말을 /voice/board/ask 로 보내 답을 읽어 준다.
  * 명령에는 현황판 열쇠가 아닌 따로 넣은 명령 열쇠(boardTalkKey)를 쓴다.
  * (이 문자열은 TS 템플릿이라 스크립트 안에 역따옴표·역슬래시를 쓰지 않는다)
  */
@@ -174,27 +175,38 @@ export const WORK_BOARD_HTML = `<!doctype html>
   setInterval(stamp, 30000);
 })();
 
-// 늘 듣기: 「클로드」가 들리면 그 뒤 말을 보내고 답을 읽어 준다
+// 늘 듣기: 마이크 소리를 말 단위로 잘라 Mac 으로 보내 받아 적고, 「클로드」가 들리면 그 뒤 말에 답한다
 (function () {
-  var R = window.SpeechRecognition || window.webkitSpeechRecognition;
   var pill = document.getElementById("talk");
   var box = document.getElementById("voice");
   // 명령 열쇠는 주소에 두지 않고 기기에 한 번 넣어 둔다 (현황판 열쇠와 따로)
   var TALK_KEY = "voiceTalkKey";
-  // 멀리서 부르면 「클로」로만 받아 적을 때가 많다. 클로징·클로버는 빼려고 「클로」는 따로 떨어진 낱말만 받는다
-  var WAKE = /(클로드|글로드|크로드|claude|클로(?= |$))( ?야| ?아)?/gi;
-  var RESUME_WAIT_MS = 800;   // 소리가 막혀 있으면 resume 이 끝나지 않는다. 이만큼만 기다린다
-  var SILENCE_MS = 1600;      // 말이 끝났다고 보는 조용한 시간
-  var WAIT_COMMAND_MS = 7000; // 「클로드」만 듣고 다음 말을 기다리는 시간
+  var BUILD = "__BUILD__";      // 서버가 화면 내용으로 만든 값. 달라지면 새 화면을 받는다
+  var RATE = 16000;             // Mac 으로 보내는 소리 (16kHz 모노)
+  var FRAME = 4096;
+  var START_FRAMES = 2;         // 연달아 이만큼 소리가 나야 말이 시작됐다고 본다
+  var END_SILENCE_MS = 800;     // 말이 끝났다고 보는 조용한 시간
+  var MAX_SEG_MS = 12000;
+  var MIN_VOICED_MS = 200;
+  var PRE_ROLL_MS = 500;        // 말 첫머리가 잘리지 않게 앞 소리를 붙인다
+  var MIN_LEVEL = 0.00006;      // 이보다 작은 소리는 말로 보지 않는다 (소리 처리를 끄면 마이크 소리가 아주 작게 들어온다)
+  var MAX_BOOST = 300;          // 작게 들어온 말은 보내기 전에 이 배수까지 키운다
+  var OVER_FLOOR = 2.8;         // 주변 소음보다 이만큼 커야 말로 본다
+  var FOLLOW_MS = 8000;         // 「클로드」만 부른 뒤 다음 말을 기다리는 시간
+  var AFTER_PLAY_MS = 400;      // 답 소리가 끝난 뒤 울림이 가라앉는 시간
+  var STATUS_MS = 10000;
+  var TEST_GAP_MS = 2500;       // 점검 소리 토막 사이
+  var STALL_MS = 6000;          // 이만큼 소리가 안 들어오면 마이크를 다시 켠다
+  var MIC_RETRY_MS = 15000;
   var ASK_TIMEOUT_MS = 130000;
-  var BUSY_LIMIT_MS = 240000; // 무슨 일이 있어도 이 시간 뒤엔 다시 듣는다
+  var BUSY_LIMIT_MS = 240000;   // 무슨 일이 있어도 이 시간 뒤엔 다시 듣는다
   var ANSWER_SHOW_MS = 90000;
-  var QUIET_ERRORS = { "no-speech": 1, "aborted": 1 };
-  var away = false; // 외출 중엔 소리를 받지 않는다
-  var rec = null, busy = 0, blocked = false, timer = 0, hideTimer = 0, startedAt = 0, retryMs = 300, lastError = "";
-  // 아이폰·아이패드는 화면을 한 번 눌러야 소리를 낼 수 있다. 눌러서 깨운 AudioContext 로 답을 튼다
+  var REPLY_GAIN = 1.3;         // 답은 조금 크게 읽는다 (넘치는 소리는 압축기가 누른다)
   var AC = window.AudioContext || window.webkitAudioContext;
-  var audioCtx = AC ? new AC() : null, source = null, soundReady = false;
+  var away = false, busy = 0, hideTimer = 0, followTimer = 0;
+  var ctx = null, stream = null, nodes = [], starting = false, lastFrameAt = 0, micError = "", hearError = "";
+  var floor = 0.002, voicedRun = 0, speaking = false, seg = [], segMs = 0, voicedMs = 0, silenceMs = 0, segLevel = 0, pre = [], preMs = 0;
+  var gateUntil = 0, followUntil = 0, queue = [], sending = false, sent = 0, lastHeard = "", peak = 0, playPeak = 0, played = 0, source = null, testSeen = 0;
 
   function setPill(s, text) { pill.dataset.s = s; pill.textContent = text; }
   function show(q, a) {
@@ -204,66 +216,208 @@ export const WORK_BOARD_HTML = `<!doctype html>
     box.style.display = q || a ? "block" : "none";
     if (a) hideTimer = setTimeout(function () { show("", ""); }, ANSWER_SHOW_MS);
   }
-  function idle() { setPill("listen", soundReady ? "🎙 「클로드」 하고 부르세요" : "🎙 「클로드」 하고 부르세요 · 🔈 소리는 화면을 한 번 눌러야 나와요"); }
   function talkKey() { return localStorage.getItem(TALK_KEY) || ""; }
-  if (!R) { setPill("off", "이 기기는 음성 인식이 안 돼요"); return; }
-
-  function listen() {
-    if (away) { setPill("off", "🏠 외출 중엔 듣지 않아요"); return; }
-    if (rec || busy || blocked || document.visibilityState !== "visible") return;
-    if (!talkKey()) { setPill("off", "🎙 눌러서 열쇠 넣기"); return; }
-    rec = new R();
-    rec.lang = "ko-KR"; rec.continuous = true; rec.interimResults = true;
-    lastError = "";
-    rec.onresult = function (e) {
-      var t = "";
-      for (var i = 0; i < e.results.length; i++) t += e.results[i][0].transcript;
-      heard(t);
-    };
-    rec.onerror = function (e) {
-      lastError = e.error;
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-        blocked = true;
-        setPill("off", "🎙 눌러서 듣기 켜기");
-      }
-    };
-    rec.onend = function () {
-      rec = null;
-      clearTimeout(timer);
-      if (busy || blocked || away) return;
-      // 조용해서 끝난 건 바로 다시 듣고, 진짜 오류로 금방 끝나면 점점 늦게 다시 시도한다
-      var failedFast = !QUIET_ERRORS[lastError] && Date.now() - startedAt < 3000;
-      retryMs = failedFast ? Math.min(retryMs * 2, 30000) : 300;
-      setTimeout(listen, retryMs);
-    };
-    try { startedAt = Date.now(); rec.start(); idle(); } catch (err) { rec = null; setTimeout(listen, 3000); }
+  function live() {
+    return !!stream && stream.getAudioTracks().some(function (t) { return t.readyState === "live"; });
+  }
+  function idle() {
+    if (busy) return;
+    if (away) return setPill("off", "🏠 외출 중엔 듣지 않아요");
+    if (!talkKey()) return setPill("off", "🎙 눌러서 열쇠 넣기");
+    if (micError) return setPill("off", micError);
+    if (!live() || !ctx) return setPill("off", "🎙 마이크 켜는 중");
+    if (ctx.state !== "running") return setPill("off", "🎙 화면을 한 번 눌러 주세요");
+    if (Date.now() < followUntil) return setPill("hear", "말씀하세요");
+    setPill("listen", "🎙 「클로드」 하고 부르세요");
   }
 
-  function heard(t) {
-    var m, end = -1;
-    WAKE.lastIndex = 0;
-    while ((m = WAKE.exec(t))) end = m.index + m[0].length;
-    if (end < 0) return;
-    var command = t.slice(end).replace(/^[ ,.!?]+/, "").trim();
-    setPill("hear", "듣는 중…");
-    show(command || "말씀하세요", "");
-    clearTimeout(timer);
-    timer = setTimeout(function () {
-      if (command) ask(command);
-      else { show("", ""); if (rec) rec.abort(); }
-    }, command ? SILENCE_MS : WAIT_COMMAND_MS);
+  function resetSeg() { speaking = false; seg = []; segMs = 0; voicedMs = 0; silenceMs = 0; segLevel = 0; voicedRun = 0; }
+  function stop() {
+    nodes.forEach(function (n) { try { n.disconnect(); } catch (err) {} });
+    nodes = [];
+    if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
+    stream = null; pre = []; preMs = 0; queue = [];
+    resetSeg();
+  }
+  function wakeSound() {
+    if (!ctx) return;
+    var waited = new Promise(function (ok) { setTimeout(ok, 800); });
+    Promise.race([ctx.state === "running" ? Promise.resolve() : ctx.resume(), waited]).then(idle, idle);
+  }
+  function start() {
+    if (starting || away || !talkKey() || document.visibilityState !== "visible") return idle();
+    if (live()) return wakeSound();
+    if (!navigator.mediaDevices || !AC) { micError = "🎙 마이크는 「작업 현황 S」에서만 켜져요"; return idle(); }
+    stop();
+    starting = true;
+    idle();
+    // 통화용 소리 처리(에코·잡음 제거)는 끈다. 가까운 목소리에 맞춰져 있어 멀리서 부르는 말을 깎고, 답 소리도 작게 낸다.
+    // 답을 읽는 동안에는 듣지 않으므로 에코 제거가 없어도 제 소리를 다시 듣지 않는다
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 }, video: false })
+      .then(function (s) {
+        starting = false; micError = "";
+        if (away || document.visibilityState !== "visible") { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+        stream = s;
+        s.getAudioTracks().forEach(function (t) {
+          t.onended = function () { if (stream === s) { stop(); idle(); setTimeout(start, 1000); } };
+        });
+        // 마이크를 잡은 뒤에 만들어야 아이패드가 누르지 않아도 소리를 풀어 준다
+        if (!ctx) ctx = new AC();
+        var src = ctx.createMediaStreamSource(s), proc = ctx.createScriptProcessor(FRAME, 1, 1), mute = ctx.createGain();
+        mute.gain.value = 0; // 처리기는 출력에 이어져 있어야 돈다. 마이크 소리가 스피커로 나가지 않게 0 으로
+        proc.onaudioprocess = onAudio;
+        src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+        nodes = [src, proc, mute];
+        lastFrameAt = Date.now();
+        wakeSound();
+        report();
+      })
+      .catch(function (e) {
+        starting = false;
+        micError = "🎙 마이크를 켜지 못했어요 (" + (e.name || "오류") + ")";
+        idle();
+        setTimeout(start, MIC_RETRY_MS);
+      });
+  }
+
+  // 소리 크기로 말의 시작과 끝을 가른다. 주변 소음 크기(floor)는 조용할 때마다 따라간다
+  function onAudio(e) {
+    var x = e.inputBuffer.getChannelData(0), n = x.length, sum = 0, i;
+    for (i = 0; i < n; i++) sum += x[i] * x[i];
+    var level = Math.sqrt(sum / n), ms = n / ctx.sampleRate * 1000, now = Date.now();
+    lastFrameAt = now;
+    if (level > peak) peak = level;
+    if (source && level > playPeak) playPeak = level;
+    if (busy || away || now < gateUntil) { if (speaking) resetSeg(); return; }
+    var pcm = shrink(x, ctx.sampleRate);
+    var voiced = level > Math.max(floor * OVER_FLOOR, MIN_LEVEL);
+    if (!speaking) {
+      pre.push(pcm); preMs += ms;
+      while (preMs > PRE_ROLL_MS && pre.length > 1) { pre.shift(); preMs -= ms; }
+      if (voiced) voicedRun++; else { voicedRun = 0; floor = Math.max(floor * 0.9 + level * 0.1, 0.00002); }
+      if (voicedRun >= START_FRAMES) {
+        speaking = true; seg = pre; segMs = preMs; voicedMs = voicedRun * ms; silenceMs = 0; segLevel = 0; pre = []; preMs = 0;
+        if (pill.dataset.s === "listen") setPill("hear", "듣는 중…");
+      }
+      return;
+    }
+    seg.push(pcm); segMs += ms; segLevel += level;
+    if (voiced) { voicedMs += ms; silenceMs = 0; } else silenceMs += ms;
+    if (silenceMs < END_SILENCE_MS && segMs < MAX_SEG_MS) return;
+    // 끊이지 않는 소리(환풍기·TV)는 주변 소음으로 삼아 다음부터 말로 보지 않는다
+    if (segMs >= MAX_SEG_MS) floor = Math.max(floor, segLevel / seg.length / OVER_FLOOR);
+    var done = seg, enough = voicedMs >= MIN_VOICED_MS;
+    resetSeg();
+    if (enough) { queue.push(done); if (queue.length > 2) queue.shift(); pump(); }
+    idle();
+  }
+  function shrink(x, rate) {
+    var step = rate / RATE, n = Math.floor(x.length / step), out = new Float32Array(n), i, j, a, b, sum;
+    for (i = 0; i < n; i++) {
+      a = Math.floor(i * step); b = Math.max(a + 1, Math.floor((i + 1) * step)); sum = 0;
+      for (j = a; j < b; j++) sum += x[j];
+      out[i] = sum / (b - a);
+    }
+    return out;
+  }
+  function wav(chunks) {
+    var len = 0, top = 0, i, j, off = 44, c, a;
+    for (i = 0; i < chunks.length; i++) {
+      c = chunks[i]; len += c.length;
+      for (j = 0; j < c.length; j++) { a = c[j] < 0 ? -c[j] : c[j]; if (a > top) top = a; }
+    }
+    // 멀리서 난 작은 말도 받아 적히게 가장 큰 소리를 기준으로 키운다
+    var boost = Math.min(0.7 / (top || 1), MAX_BOOST);
+    var buf = new ArrayBuffer(44 + len * 2), v = new DataView(buf);
+    function tag(at, s) { for (var k = 0; k < s.length; k++) v.setUint8(at + k, s.charCodeAt(k)); }
+    tag(0, "RIFF"); v.setUint32(4, 36 + len * 2, true); tag(8, "WAVE"); tag(12, "fmt ");
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+    tag(36, "data"); v.setUint32(40, len * 2, true);
+    for (i = 0; i < chunks.length; i++) {
+      c = chunks[i];
+      for (j = 0; j < c.length; j++, off += 2) v.setInt16(off, Math.max(-1, Math.min(1, c[j] * boost)) * 32767, true);
+    }
+    return buf;
+  }
+
+  // 말 조각을 하나씩 Mac 으로 보낸다. 「클로드」만 들렸으면 다음 조각을 명령으로 받는다
+  function pump() {
+    if (sending || !queue.length) return;
+    if (busy) { queue = []; return; }
+    var follow = Date.now() < followUntil ? 1 : 0;
+    sending = true;
+    fetch("/voice/board/hear?follow=" + follow, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + talkKey(), "Content-Type": "audio/wav" },
+      body: wav(queue.shift())
+    })
+      .then(function (r) {
+        if (r.status === 401) throw new Error("🎙 열쇠가 맞지 않아요");
+        if (!r.ok) throw new Error("🎙 받아 적기가 잠시 안 돼요 (" + r.status + ")");
+        return r.json();
+      })
+      .then(function (d) {
+        sending = false; sent++; hearError = ""; lastHeard = d.heard || "";
+        if (d.command) { followUntil = 0; queue = []; beep(880); return ask(d.command); }
+        if (d.wake) waitMore();
+        idle(); pump();
+      })
+      .catch(function (e) {
+        sending = false; queue = [];
+        hearError = e.message && e.message.indexOf("🎙") === 0 ? e.message : "🎙 Mac 에 연결되지 않아요";
+        setPill("off", hearError);
+        setTimeout(idle, 5000);
+      });
+  }
+  function waitMore() {
+    followUntil = Date.now() + FOLLOW_MS;
+    beep(660);
+    show("말씀하세요", "");
+    clearTimeout(followTimer);
+    followTimer = setTimeout(function () {
+      if (busy || Date.now() < followUntil) return;
+      if (box.querySelector(".q").textContent === "말씀하세요") show("", "");
+      idle();
+    }, FOLLOW_MS + 200);
+  }
+  function beep(hz) {
+    if (!ctx || ctx.state !== "running") return;
+    var o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime;
+    o.frequency.value = hz;
+    g.gain.setValueAtTime(0.2, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.15);
+    o.connect(g); g.connect(ctx.destination); o.start(t); o.stop(t + 0.16);
+    gateUntil = Math.max(gateUntil, Date.now() + 300);
+  }
+  function playBuffer(decoded, volume, onended) {
+    var s = ctx.createBufferSource(), g = ctx.createGain(), c = ctx.createDynamicsCompressor();
+    s.buffer = decoded; g.gain.value = volume;
+    s.connect(g); g.connect(c); c.connect(ctx.destination);
+    s.onended = onended;
+    s.start(0);
+    return s;
+  }
+  function decode(blob) {
+    return blob.arrayBuffer().then(function (buf) {
+      return new Promise(function (ok, fail) { ctx.decodeAudioData(buf, ok, fail); });
+    });
   }
 
   function ask(command) {
     var id = ++busy; // 이 질문이 끝났는지는 id 로 가린다 (여러 경로에서 done 이 불려도 한 번만)
     var ctl = new AbortController();
     var watchdog = setTimeout(function () { ctl.abort(); done(); }, BUSY_LIMIT_MS);
+    var replyText = "";
     function done() {
       if (busy !== id) return;
       busy = 0;
       clearTimeout(watchdog);
       if (source) { source.onended = null; try { source.stop(); } catch (err) {} source = null; }
-      idle(); listen();
+      gateUntil = Date.now() + AFTER_PLAY_MS;
+      // 비서가 되물었으면 「클로드」 없이 바로 답할 수 있게 잠깐 기다린다
+      if (/[?？]$/.test(replyText.trim())) followUntil = Date.now() + AFTER_PLAY_MS + FOLLOW_MS;
+      idle();
+      setTimeout(idle, AFTER_PLAY_MS + FOLLOW_MS + 200);
     }
     function speak(text) {
       if (!window.speechSynthesis || !text) return done();
@@ -274,29 +428,21 @@ export const WORK_BOARD_HTML = `<!doctype html>
       setTimeout(done, Math.min(text.length * 250 + 5000, 90000));
     }
     function play(blob) {
-      if (!audioCtx) return Promise.reject(new Error("no audio"));
-      var waited = new Promise(function (ok) { setTimeout(ok, RESUME_WAIT_MS); });
-      return Promise.race([audioCtx.resume(), waited])
+      if (!ctx) return Promise.reject(new Error("no audio"));
+      var waited = new Promise(function (ok) { setTimeout(ok, 800); });
+      return Promise.race([ctx.resume(), waited])
         .then(function () {
-          if (audioCtx.state !== "running") { soundReady = false; throw new Error("audio locked"); }
-          return blob.arrayBuffer();
-        })
-        .then(function (buf) {
-          return new Promise(function (ok, fail) { audioCtx.decodeAudioData(buf, ok, fail); });
+          if (ctx.state !== "running") throw new Error("audio locked");
+          return decode(blob);
         })
         .then(function (decoded) {
           if (busy !== id) return;
-          source = audioCtx.createBufferSource();
-          source.buffer = decoded;
-          source.connect(audioCtx.destination);
-          source.onended = done;
-          source.start(0);
+          playPeak = 0; played++;
+          source = playBuffer(decoded, REPLY_GAIN, done);
         });
     }
-    if (rec) rec.abort();
     setPill("busy", "생각 중…");
     show(command, "");
-    var replyText = "";
     var askTimer = setTimeout(function () { ctl.abort(); }, ASK_TIMEOUT_MS);
     fetch("/voice/board/ask", {
       method: "POST",
@@ -320,7 +466,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
         if (!audio) return speak(replyText);
         return play(audio).catch(function () {
           if (busy !== id) return;
-          show(command, replyText + "\\n\\n🔈 소리가 막혀 있어요. 화면을 한 번 눌러 주세요.");
+          show(command, replyText + " 🔈 소리가 막혀 있어요. 화면을 한 번 눌러 주세요.");
           speak(replyText);
         });
       })
@@ -331,41 +477,79 @@ export const WORK_BOARD_HTML = `<!doctype html>
       });
   }
 
-  // 한 번 눌러 두면 소리 재생 제한이 풀린다. 열쇠가 없으면 받고, 막혔던 듣기도 다시 켠다
-  document.addEventListener("pointerdown", function () {
-    if (blocked) { blocked = false; listen(); }
-  });
-  // 아이패드 사파리는 손을 뗄 때(touchend·click)를 「누름」으로 쳐야 소리를 풀어 준다
-  document.addEventListener("touchend", unlockSound);
-  document.addEventListener("click", unlockSound);
-  function unlockSound() {
-    if (!audioCtx) return;
-    // 눌렀을 때 조용한 소리를 한 번 내야 이후 답을 소리로 낼 수 있다
-    var silent = audioCtx.createBuffer(1, 1, 22050), s = audioCtx.createBufferSource();
-    s.buffer = silent; s.connect(audioCtx.destination); s.start(0);
-    audioCtx.resume().then(function () {
-      if (audioCtx.state !== "running" || soundReady) return;
-      soundReady = true;
-      if (pill.dataset.s === "listen") idle();
-    }).catch(function () {});
+  // 듣기 상태를 Mac 에 알린다. Mac 이 새 화면이 있다고 하면 받고, 점검 소리를 주면 스피커로 틀어 마이크로 다시 듣는다
+  function report() {
+    if (!talkKey() || document.visibilityState !== "visible") return;
+    var body = {
+      build: BUILD, state: pill.dataset.s, ctx: ctx ? ctx.state : "none", mic: live(), rate: ctx ? ctx.sampleRate : 0,
+      floor: Math.round(floor * 100000) / 100000, peak: Math.round(peak * 100000) / 100000, sent: sent, heard: lastHeard,
+      error: micError || hearError, app: !!navigator.standalone, mic_set: micSet(), played: played, play_peak: Math.round(playPeak * 100000) / 100000
+    };
+    peak = 0;
+    fetch("/voice/board/status", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + talkKey(), "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (!d || busy) return;
+        if (d.build && d.build !== BUILD && sessionStorage.getItem("boardBuild") !== d.build) {
+          sessionStorage.setItem("boardBuild", d.build);
+          return location.reload();
+        }
+        if (d.test && d.test !== testSeen) { testSeen = d.test; playTest(d.test, 0, d.parts || 1, d.volume || 1); }
+      })
+      .catch(function () {});
   }
+  function micSet() {
+    var t = stream && stream.getAudioTracks()[0], c = t && t.getSettings ? t.getSettings() : null;
+    return c ? "ec=" + c.echoCancellation + " ns=" + c.noiseSuppression + " agc=" + c.autoGainControl : "";
+  }
+  // 점검 소리가 여러 토막이면 사이를 띄워 튼다 (「클로드」만 부르고 잠시 뒤 말하는 경우를 보려고)
+  function playTest(id, part, parts, volume) {
+    if (!ctx || ctx.state !== "running" || part >= parts) return;
+    fetch("/voice/board/test.mp3?id=" + id + "&part=" + part, { headers: { Authorization: "Bearer " + talkKey() }, cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error("no test"); return r.blob(); })
+      .then(decode)
+      .then(function (decoded) {
+        playBuffer(decoded, volume, function () { setTimeout(function () { playTest(id, part + 1, parts, volume); }, TEST_GAP_MS); });
+      })
+      .catch(function () {});
+  }
+  setInterval(function () {
+    report();
+    if (away || busy || !talkKey() || document.visibilityState !== "visible") return;
+    if (!live()) return start();
+    if (ctx && ctx.state !== "running") return wakeSound();
+    if (Date.now() - lastFrameAt > STALL_MS) { stop(); start(); }
+  }, STATUS_MS);
+
+  // 소리가 막혀 있거나 마이크가 꺼져 있으면 화면을 한 번 눌러 푼다
+  function nudge() {
+    if (micError) { micError = ""; return start(); }
+    if (!live()) return start();
+    if (ctx && ctx.state !== "running") ctx.resume().then(idle, idle);
+  }
+  document.addEventListener("touchend", nudge);
+  document.addEventListener("click", nudge);
   pill.addEventListener("click", function () {
     if (talkKey()) return;
     var k = (prompt("음성 명령 열쇠를 넣어 주세요") || "").trim();
     if (!k) return;
     localStorage.setItem(TALK_KEY, k);
-    listen();
+    start();
   });
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") listen();
-    else if (rec) rec.abort();
+    if (document.visibilityState === "visible") start();
+    else stop();
   });
   window.addEventListener("away", function (e) {
     away = !!e.detail;
-    if (away && rec) rec.abort();
-    listen();
+    if (away) stop();
+    start();
   });
-  listen();
+  start();
 })();
 
 // 외출 모드: 서버가 외출이라고 하면 카메라를 켜고, 움직임이 보일 때만 사진과 짧은 영상을 보낸다 (소리는 받지 않는다)
