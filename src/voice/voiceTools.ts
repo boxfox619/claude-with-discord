@@ -119,6 +119,13 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
   );
 
   server.tool(
+    "night_mode",
+    "Turn the iPad's night mode on or off, or check it. While it is on nothing is played aloud: replies appear only as text on the screen. It also switches by schedule; a manual change lasts until the next scheduled switch. Use when the user asks for quiet, says they are going to sleep, or wants the sound back.",
+    { action: z.enum(["on", "off", "status"]) },
+    async ({ action }) => textResult(action === "status" ? manager.nightMode.status() : manager.nightMode.set(action === "on")),
+  );
+
+  server.tool(
     "list_threads",
     "List Claude sessions in Discord that are active now (not only voice tasks): thread id, name, whether working.",
     {},

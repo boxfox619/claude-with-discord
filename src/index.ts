@@ -12,6 +12,7 @@ import { closeMessageStore } from "./db/messageStore.js";
 import { VoiceManager } from "./voice/voiceManager.js";
 import { startVoiceHttp } from "./voice/voiceHttp.js";
 import { HomeCam } from "./voice/homeCam.js";
+import { NightMode } from "./voice/nightMode.js";
 import type { Server } from "http";
 import { loadApiKeys, startTokenAutoRefresh, stopTokenAutoRefresh, startBotTokenManager, stopBotTokenManager, startApiKeyMonitor, stopApiKeyMonitor } from "./services/claudeAuth.js";
 
@@ -93,7 +94,8 @@ let voiceServers: Server[] = [];
 client.once("ready", () => {
   const voice = getConfig().voice;
   if (!voice?.enabled) return;
-  const manager = new VoiceManager(client, sessionManager);
+  const nightMode = new NightMode(() => getConfig().voice ?? {});
+  const manager = new VoiceManager(client, sessionManager, nightMode);
   manager
     .start()
     .then(() => {
@@ -101,7 +103,7 @@ client.once("ready", () => {
       const guildId = dispatch && "guildId" in dispatch ? dispatch.guildId : undefined;
       const homeCam = new HomeCam(client, voice.dispatch_channel_id);
       homeCam.listen();
-      voiceServers = startVoiceHttp(manager, homeCam, {
+      voiceServers = startVoiceHttp(manager, homeCam, nightMode, {
         host: voice.http_host,
         port: voice.http_port,
         httpsPort: voice.https_port,

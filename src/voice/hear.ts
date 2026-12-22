@@ -13,7 +13,7 @@ const STT_TIMEOUT_MS = 20_000;
 const WAV_HEADER_BYTES = 44;
 const BYTES_PER_SECOND = 32_000; // 16kHz 16비트 모노
 const MIN_SECONDS = 0.2;
-const MAX_SECONDS = 20;
+const MAX_SECONDS = 50; // 이어 붙인 명령은 30초를 넘기면 끊고, 마지막 조각들이 더 붙을 수 있다
 const HEARD_KEEP = 60;
 const CLIP_KEEP = 30; // 부른 말이 어떻게 들렸는지 보려고 「클로드」가 든 조각만 몇 개 Mac 에 둔다 (돌려 쓴다)
 const OTHER_TEXT_CHARS = 40; // 부르지 않은 말은 앞머리만 기억한다 (집 안 대화를 남기지 않으려고)
@@ -63,6 +63,7 @@ export function parseWake(text: string, follow = false): WakeResult {
   for (const match of text.matchAll(WAKE)) {
     start = match.index;
     end = match.index + match[0].length;
+    if (follow) break; // 이미 부른 뒤에 이어진 말이다. 중간에 또 불러도 앞말을 버리지 않는다
   }
   const strip = (part: string) => part.replace(WAKE, " ").replace(/\s+/g, " ").replace(EDGE_NOISE, "");
   if (end < 0) {
