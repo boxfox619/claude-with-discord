@@ -6,6 +6,7 @@
  */
 import "../src/env.js";
 import { startVoiceHttp } from "../src/voice/voiceHttp.js";
+import { HomeCam } from "../src/voice/homeCam.js";
 import { NightMode } from "../src/voice/nightMode.js";
 
 const manager = {
@@ -15,7 +16,8 @@ const manager = {
     elapsedMs: 0,
   }),
 };
-const homeCam = { isAway: () => false, receive: async () => false, setAway: async () => {} };
+// 디스코드 없이 돈다. 외출 상태와 움직임 영상은 이 폴더의 data/ 에 따로 남는다
+const homeCam = new HomeCam({ channels: { fetch: async () => null } } as never, "0");
 // NIGHT_START=22:40 NIGHT_END=22:45 처럼 주면 저절로 켜지고 꺼지는 것을 바로 볼 수 있다
 const nightMode = new NightMode(() => ({ night_start: process.env.NIGHT_START, night_end: process.env.NIGHT_END }));
 startVoiceHttp(manager, homeCam, nightMode, { host: process.env.VOICE_DEV_HOST ?? "127.0.0.1", port: 3861, httpsPort: 3862 });

@@ -20,6 +20,11 @@ export function boardTalkKey(voiceToken: string): string {
   return createHmac("sha256", voiceToken).update("work-board-talk").digest("hex").slice(0, 40);
 }
 
+/** 집 카메라 보기 화면의 열쇠. 보기만 되고 켜고 끄지는 못한다 */
+export function camViewKey(voiceToken: string): string {
+  return createHmac("sha256", voiceToken).update("home-cam-view").digest("hex").slice(0, 40);
+}
+
 const DONE_TTL_MS = 24 * 3600 * 1000; // board.py 의 끝남 목록과 같은 기준
 
 export type BoardGroup = "decision" | "stop" | "run" | "done";

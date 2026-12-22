@@ -95,13 +95,13 @@ client.once("ready", () => {
   const voice = getConfig().voice;
   if (!voice?.enabled) return;
   const nightMode = new NightMode(() => getConfig().voice ?? {});
-  const manager = new VoiceManager(client, sessionManager, nightMode);
+  const homeCam = new HomeCam(client, voice.dispatch_channel_id);
+  const manager = new VoiceManager(client, sessionManager, nightMode, homeCam);
   manager
     .start()
     .then(() => {
       const dispatch = client.channels.cache.get(voice.dispatch_channel_id);
       const guildId = dispatch && "guildId" in dispatch ? dispatch.guildId : undefined;
-      const homeCam = new HomeCam(client, voice.dispatch_channel_id);
       homeCam.listen();
       voiceServers = startVoiceHttp(manager, homeCam, nightMode, {
         host: voice.http_host,

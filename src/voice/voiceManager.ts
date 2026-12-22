@@ -2,6 +2,7 @@
  * 음성 비서: 디스코드 스레드 하나에 붙은 대화 세션(소넷)이 작업을 다른 스레드(워커)에 맡기고 관리한다.
  * 아이패드 시리 단축어 → HTTP(voiceHttp) → ask() → 음성 스레드 세션 → 답을 소리로 돌려준다.
  */
+import type { HomeCam } from "./homeCam.js";
 import type { NightMode } from "./nightMode.js";
 import type { Client, ThreadChannel } from "discord.js";
 import { ChannelType } from "discord.js";
@@ -64,6 +65,7 @@ export class VoiceManager {
     private readonly client: Client,
     private readonly sessions: SessionManager,
     readonly nightMode: NightMode,
+    readonly homeCam: HomeCam,
   ) {}
 
   private get config(): VoiceConfig & typeof DEFAULTS {
