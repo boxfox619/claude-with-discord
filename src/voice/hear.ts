@@ -63,6 +63,7 @@ export function parseWake(text: string, follow = false): WakeResult {
   for (const match of text.matchAll(WAKE)) {
     start = match.index;
     end = match.index + match[0].length;
+    if (follow) break; // 이미 부른 뒤에 이어진 말이다. 중간에 또 불러도 앞말을 버리지 않는다
   }
   const strip = (part: string) => part.replace(WAKE, " ").replace(/\s+/g, " ").replace(EDGE_NOISE, "");
   if (end < 0) {

@@ -9,7 +9,7 @@ import { startVoiceHttp } from "../src/voice/voiceHttp.js";
 import { NightMode } from "../src/voice/nightMode.js";
 
 const manager = {
-  ask: async (text: string) => ({
+  ask: async (text: string) => (console.log("[dev] ask", text), {
     reply: `점검용 답이에요. ${text} 라고 들었어요. 긴 답을 토막으로 나눠 읽는지 보려고 문장을 더 붙였어요. 이 문장이 끊기지 않고 이어서 들리면 정상이에요.`,
     timedOut: false,
     elapsedMs: 0,
@@ -18,4 +18,5 @@ const manager = {
 const homeCam = { isAway: () => false, receive: async () => false, setAway: async () => {} };
 // NIGHT_START=22:40 NIGHT_END=22:45 처럼 주면 저절로 켜지고 꺼지는 것을 바로 볼 수 있다
 const nightMode = new NightMode(() => ({ night_start: process.env.NIGHT_START, night_end: process.env.NIGHT_END }));
-startVoiceHttp(manager, homeCam, nightMode, { host: process.env.VOICE_DEV_HOST ?? "127.0.0.1", port: 3861, httpsPort: 3862 });
+const port = Number(process.env.VOICE_DEV_PORT) || 3861; // 다른 작업과 동시에 점검할 때 바꾼다
+startVoiceHttp(manager, homeCam, nightMode, { host: process.env.VOICE_DEV_HOST ?? "127.0.0.1", port, httpsPort: port + 1 });
