@@ -5,9 +5,34 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { VoiceManager } from "./voiceManager.js";
 import type { VoiceTask } from "./taskStore.js";
+import { readWorkBoard, type BoardItem } from "./workBoard.js";
 
 const SUMMARY_CHARS = 400;
 const DETAIL_CHARS = 3000;
+const BOARD_LINE_CHARS = 200;
+const BOARD_DONE_ITEMS = 6;
+
+/** 아이패드 현황판에 보이는 것과 같은 내용을 말로 옮기기 좋게 줄인다 */
+function describeBoard() {
+  const board = readWorkBoard();
+  if (!board) return "작업 현황판을 읽지 못했습니다.";
+  const brief = (item: BoardItem) => ({
+    thread_id: item.threadId,
+    title: item.title,
+    summary: item.line.slice(0, BOARD_LINE_CHARS) || undefined,
+    decision_needed: item.decision.slice(0, BOARD_LINE_CHARS) || undefined,
+    from_voice: item.voice || undefined,
+  });
+  const of = (group: BoardItem["group"]) => board.items.filter((item) => item.group === group).map(brief);
+  const done = of("done");
+  return {
+    decision_needed: of("decision"),
+    stopped: of("stop"),
+    running: of("run"),
+    finished_last_24h_count: done.length,
+    finished_recent: done.slice(0, BOARD_DONE_ITEMS),
+  };
+}
 
 function textResult(value: unknown) {
   const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
@@ -74,6 +99,13 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
     "Stop a running or queued dispatched task.",
     { id: z.number().int() },
     async ({ id }) => textResult(await manager.stopTask(id)),
+  );
+
+  server.tool(
+    "work_board",
+    "The work board shown on the iPad: every Claude session in Discord (not only voice tasks) grouped into decision needed / stopped / running / finished in the last 24h, with a one-line summary and the pending decision. Use this first for any question about what is running, what is waiting for the user, or what finished.",
+    {},
+    async () => textResult(describeBoard()),
   );
 
   server.tool(
