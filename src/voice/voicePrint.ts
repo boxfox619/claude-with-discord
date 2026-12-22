@@ -96,6 +96,7 @@ export async function checkVoice(wav: Buffer, sentences: Sentence[], config: Voi
     const span = (from: number, to: number): [number, number] => [Math.max(0, from - EDGE_S), to + EDGE_S];
     const spans = [span(sentences[0].start, sentences[sentences.length - 1].end), ...sentences.map((s) => span(s.start, s.end))];
     const [whole, ...scores] = (await embedVoice(wav, sentences.length > 1 ? spans : spans.slice(0, 1))).map((v) => similarity(v, print));
+    if (![whole, ...scores].every(Number.isFinite)) throw new Error("voice print does not fit the model (enroll again)");
     return judge(sentences, whole, sentences.length > 1 ? scores : [whole], match);
   } catch (err) {
     console.error("[voice] voice check failed:", err instanceof Error ? err.message : err);

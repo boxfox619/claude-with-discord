@@ -22,6 +22,7 @@ const REPORT_FIELDS = ["build", "state", "ctx", "mic", "rate", "floor", "peak", 
 const REPORT_TEXT_CHARS = 120;
 const MIXED_BEFORE_CHARS = 8; // 「있잖아」「여보세요」 같은 짧은 앞말은 섞인 말로 보지 않는다
 const SENTENCE_GAP_S = 0.6; // 낱말 사이가 이만큼 비면 다른 말로 나눈다 (TV 와 사용자 말이 한 문장으로 적힐 때가 있다)
+const CLOCK_SLACK_S = 0.5; // 받아 적은 토막과 그 안 낱말들의 길이가 이보다 다르면 사이에 빠진 침묵이 있다
 const CLIP_DIR = resolve(process.cwd(), "data", "voice-heard");
 
 // 낱말로 떨어져 있을 때만 부름으로 본다 (클로즈업·클로드가 같은 말은 아니다)
@@ -104,13 +105,25 @@ export function isUsableWav(wav: Buffer): boolean {
 interface WhisperBody {
   text?: string;
   error?: string;
-  segments?: { words?: { word: string; start: number; end: number }[] }[];
+  segments?: { start: number; end: number; words?: { word: string; start: number; end: number }[] }[];
 }
 
-/** 받아 적은 낱말을 문장과 쉰 자리에서 나눈다. 어디서 어디까지인지 알아야 문장마다 목소리를 볼 수 있다 */
+/**
+ * 받아 적은 낱말을 문장과 쉰 자리에서 나눈다. 어디서 어디까지인지 알아야 문장마다 목소리를 볼 수 있다.
+ * 위스퍼는 토막(segment) 시각은 원래 소리대로, 낱말 시각은 침묵을 뺀 소리대로 준다. 그래서 토막마다 낱말 시각을 되돌린다
+ */
 export function splitSentences(segments: WhisperBody["segments"] = []): Sentence[] {
   const out: Sentence[] = [];
-  for (const { words = [] } of segments) {
+  for (const segment of segments) {
+    if (!segment.words?.length) continue;
+    const from = segment.words[0].start;
+    const removed = segment.end - segment.start - (segment.words[segment.words.length - 1].end - from);
+    // 토막 안에서 침묵이 빠졌으면 어느 낱말부터 밀렸는지 알 수 없다. 나누지 않고 토막을 통째로 본다
+    if (Math.abs(removed) > CLOCK_SLACK_S) {
+      out.push({ text: segment.words.map((w) => w.word).join(""), start: segment.start, end: segment.end });
+      continue;
+    }
+    const words = segment.words.map((w) => ({ word: w.word, start: w.start - from + segment.start, end: w.end - from + segment.start }));
     let open = false;
     for (const { word, start, end } of words) {
       const last = out[out.length - 1];
@@ -132,6 +145,7 @@ async function transcribe(wav: Buffer): Promise<{ text: string; sentences: Sente
   form.append("file", new Blob([new Uint8Array(wav)], { type: "audio/wav" }), "heard.wav");
   form.append("language", "ko");
   form.append("response_format", "verbose_json");
+  form.append("no_language_probabilities", "true"); // 쓰지 않는 언어 확률을 계산하느라 0.4초 늦어진다
   form.append("temperature", "0");
   form.append("prompt", STT_PROMPT);
   const res = await fetch(STT_URL, { method: "POST", body: form, signal: AbortSignal.timeout(STT_TIMEOUT_MS) });

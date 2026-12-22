@@ -1,6 +1,6 @@
 /**
  * 말소리에서 목소리 특징(192개 숫자)을 뽑아 주는 작은 서버. pm2 의 voice-print (ecosystem.config.cjs) 가 이 Mac 안에서만 띄운다.
- * 모델이 메모리를 150MB 남짓 써서 봇과 따로 돌린다. 누구 목소리인지는 여기서 정하지 않는다 (voicePrint.ts).
+ * 모델이 메모리를 300~400MB 써서 봇과 따로 돌린다. 누구 목소리인지는 여기서 정하지 않는다 (voicePrint.ts).
  *   POST /embed?spans=0.2-4.5,5.8-11   본문은 16kHz 16비트 모노 WAV → {"embeddings": [[…], …]}
  */
 import { createServer } from "http";

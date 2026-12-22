@@ -49,7 +49,7 @@ module.exports = {
       exec_mode: "fork",
       autorestart: true,
       watch: false,
-      max_memory_restart: "400M",
+      max_memory_restart: "800M",
       min_uptime: "5s",
       restart_delay: 5000,
     },
