@@ -34,11 +34,14 @@ import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
 import { boardKey, boardTalkKey, camViewKey, readWorkBoard, shortcutKey } from "./workBoard.js";
+import type { ShortTitles } from "./shortTitles.js";
 import { WORK_BOARD_HTML } from "./workBoardPage.js";
 import { HOME_CAM_HTML } from "./homeCamPage.js";
 import { parseAwayCommand, type CamEvent, type HomeCam } from "./homeCam.js";
 import { Hearing, isUsableWav } from "./hear.js";
 import { parseNightCommand, type NightMode } from "./nightMode.js";
+import { isEndCommand, parseViewCommand } from "./boardCommands.js";
+import type { VoiceConfig } from "../types.js";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
@@ -99,7 +102,18 @@ export function isPrivatePath(secure: boolean, address: string | undefined): boo
   return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] < 128;
 }
 
+const ROTATE_SECONDS = { fallback: 9, min: 4, max: 60 };
+const TALK_SECONDS = { fallback: 25, min: 5, max: 60 };
+
+function clampSeconds(value: unknown, { fallback, min, max }: { fallback: number; min: number; max: number }): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, min), max) : fallback;
+}
+
 interface VoiceHttpOptions {
+  /** 현황판에 크게 띄울 짧은 제목을 붙인다 */
+  titles?: Pick<ShortTitles, "apply">;
+  /** 물을 때마다 읽는다 (설정을 바꾸면 봇을 다시 띄우지 않아도 화면이 따라간다) */
+  board?: () => Pick<VoiceConfig, "board_rotate_seconds" | "talk_seconds">;
   host?: string;
   port?: number;
   httpsPort?: number;
@@ -107,7 +121,7 @@ interface VoiceHttpOptions {
 }
 
 export function startVoiceHttp(
-  manager: Pick<VoiceManager, "ask">,
+  manager: Pick<VoiceManager, "ask" | "cancel" | "warmUp" | "markDelivered">,
   homeCam: Pick<HomeCam, "isAway" | "receive" | "setAway" | "quietMs" | "isWatched" | "view" | "status" | "clips" | "clipPath">,
   night: Pick<NightMode, "status" | "set">,
   options: VoiceHttpOptions,
@@ -150,7 +164,13 @@ export function startVoiceHttp(
       return;
     }
     res.setHeader("Cache-Control", "no-store");
-    res.json(board);
+    const settings = options.board?.() ?? {};
+    res.json({
+      ...board,
+      items: options.titles?.apply(board.items) ?? board.items,
+      rotateMs: clampSeconds(settings.board_rotate_seconds, ROTATE_SECONDS) * 1000,
+      talkMs: clampSeconds(settings.talk_seconds, TALK_SECONDS) * 1000,
+    });
   });
 
   // 여러 토막으로 나눈 답의 뒷부분 소리. 화면이 이어서 가져간다
@@ -180,11 +200,21 @@ export function startVoiceHttp(
       return;
     }
     try {
-      const quick = await quickReply(text, req.path === "/voice/board/ask");
-      const result = quick === null ? await manager.ask(text) : { reply: quick, timedOut: false, elapsedMs: 0 };
+      const fromBoard = req.path === "/voice/board/ask";
+      // 생각하는 동안 이어 한 말이면 하던 답을 그만두고 두 말을 합쳐 답한다
+      if (fromBoard && req.body.merge === true) manager.cancel(true);
+      const quick = await quickReply(text, fromBoard);
+      const result = quick === null
+        ? await manager.ask(text, { cutOff: fromBoard && req.body.cutOff === true })
+        : { reply: quick, timedOut: false, elapsedMs: 0 };
+      if ("cancelled" in result && result.cancelled) {
+        res.status(409).json({ cancelled: true });
+        return;
+      }
       // 답을 만드는 사이에 밤이 됐거나 비서가 야간 모드를 바꿨을 수 있어 소리를 만들기 직전에 본다
       const nightNow = night.status();
       res.setHeader("X-Night", encodeURIComponent(JSON.stringify(nightNow)));
+      if (nightNow.on || req.query.format === "json") manager.markDelivered();
       if (req.query.format === "json") {
         res.json({ ...result, quiet: nightNow.on });
         return;
@@ -207,10 +237,13 @@ export function startVoiceHttp(
       console.log(`[voice] tts first ${Date.now() - ttsStartedAt}ms (${result.reply.length}자, ${pieces.length}토막)`);
       if (!audio) {
         res.json(result);
+        if (!res.destroyed) manager.markDelivered();
         return;
       }
       res.setHeader("Content-Type", "audio/mpeg");
-      res.setHeader("X-Reply-Text", encodeURIComponent(result.reply.slice(0, MAX_HEADER_CHARS)));
+      // 토막마다 한 줄. 화면이 지금 읽는 토막을 자막으로 띄운다
+      const shown = req.query.parts === "1" ? pieces.map((piece) => piece.replace(/\s+/g, " ")).join("\n") : result.reply;
+      res.setHeader("X-Reply-Text", encodeURIComponent(shown.slice(0, MAX_HEADER_CHARS)));
       if (pieces.length > 1) {
         const id = randomUUID();
         const now = Date.now();
@@ -220,6 +253,7 @@ export function startVoiceHttp(
         res.setHeader("X-Reply-Parts", String(pieces.length));
       }
       res.send(audio);
+      if (!res.destroyed) manager.markDelivered();
     } catch (err) {
       console.error("[voice] ask failed:", err);
       res.status(500).json({ error: "처리하지 못했습니다" });
@@ -241,6 +275,10 @@ export function startVoiceHttp(
     if (isValidToken(req.header("authorization"), talkKey)) return next();
     res.status(401).json({ error: "unauthorized" });
   };
+  app.post("/voice/board/cancel", requireTalkKey, (_req, res) => {
+    manager.cancel(false);
+    res.json({ ok: true });
+  });
   app.get("/voice/board/reply.mp3", requireTalkKey, (req, res) => {
     const sound = replySounds.get(String(req.query.id))?.sounds[Number(req.query.part)];
     if (!sound) {
@@ -372,7 +410,17 @@ export function startVoiceHttp(
             res.status(429).json({ error: "받아 적기가 밀려 있습니다" });
             return;
           }
-          res.json({ heard: heard.text, wake: heard.wake, command: heard.command, quiet: parseNightCommand(heard.command) === true, night: night.status() });
+          if (heard.wake && !homeCam.isAway()) manager.warmUp();
+          res.json({
+            heard: heard.text,
+            wake: heard.wake,
+            command: heard.command,
+            quiet: parseNightCommand(heard.command) === true,
+            // 이어 듣는 중의 「끝」 한 글자는 너무 짧아 명령으로 잡히지 않으므로 들은 말 전체로 본다
+            end: isEndCommand(heard.command || (heard.follow ? heard.text : "")),
+            view: parseViewCommand(heard.command),
+            night: night.status(),
+          });
         })
         .catch((err) => {
           console.error("[voice] hear failed:", err instanceof Error ? err.message : err);

@@ -1,0 +1,52 @@
+<!doctype html>
+<!-- 현황판 몰입형 화면 시안 3개 (2026-12-22). ?look=horizon|aurora|ember & scene=run|decision|speak|night -->
+<html lang="ko"><head><meta charset="utf-8"><title>현황판 시안</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;overflow:hidden;background:#030407;color:#f4f6fb;font-family:-apple-system,"Apple SD Gothic Neo",system-ui,sans-serif;-webkit-font-smoothing:antialiased;word-break:keep-all}
+  #sky,#sky i{position:absolute;inset:0;display:block}
+  #stage{position:absolute;inset:0;display:flex;flex-direction:column}
+  .label{font-weight:600;letter-spacing:-.02em}
+  .label b{font-weight:700;font-variant-numeric:tabular-nums}
+  .title{font-weight:700;letter-spacing:-.035em;line-height:1.2;text-wrap:balance}
+  #foot{position:absolute;left:0;right:0;bottom:30px;text-align:center;font-size:22px;font-weight:500;color:#fff;opacity:.5}
+  [data-scene=run]{--h:216;--s:90%} [data-scene=decision]{--h:24;--s:92%} [data-scene=speak]{--h:200;--s:60%} [data-scene=night]{--h:230;--s:40%}
+
+  /* 1. 수평선: 검은 화면 아래로 행성 가장자리 같은 빛. 글 뒤는 비워 둔다 */
+  .horizon #sky .a{left:50%;right:auto;top:274px;bottom:auto;width:3000px;height:3000px;margin-left:-1500px;background:radial-gradient(circle,#030407 0 1139px,hsla(var(--h),var(--s),94%,.95) 1141px,hsla(var(--h),var(--s),72%,.62) 1147px,hsla(var(--h),var(--s),58%,.4) 1168px,hsla(var(--h),var(--s),50%,.24) 1215px,hsla(var(--h),var(--s),45%,.11) 1300px,hsla(var(--h),var(--s),42%,.035) 1400px,transparent 1500px)}
+  .horizon #sky .b{background:linear-gradient(90deg,#030407 0,transparent 32%,transparent 68%,#030407 100%)}
+  .horizon #stage{align-items:center;text-align:center;padding:64px 72px 0}
+  .horizon .label{font-size:46px;color:hsl(var(--h) var(--s) 80%)}
+  .horizon .label b{font-size:46px;margin-left:14px;color:#fff}
+  .horizon .title{height:480px;display:flex;align-items:center;font-size:112px;max-width:1050px}
+  .horizon[data-scene=speak] #sky .a{transform:translateY(-52px);filter:brightness(1.35)}
+
+  /* 2. 오로라: 색이 천천히 흐르는 빛 장막, 글은 왼쪽 아래 */
+  .aurora #sky .a{background:radial-gradient(70% 60% at 82% 8%,hsla(var(--h),var(--s),58%,.62),transparent 70%),radial-gradient(60% 70% at 40% -10%,hsla(calc(var(--h) + 44),70%,46%,.45),transparent 70%),radial-gradient(50% 50% at 104% 60%,hsla(calc(var(--h) - 34),80%,50%,.4),transparent 70%)}
+  .aurora #sky .b{background:linear-gradient(200deg,transparent 30%,#030407 82%)}
+  .aurora #stage{justify-content:flex-end;padding:0 72px 104px}
+  .aurora .label{font-size:44px;opacity:.86}
+  .aurora .label b{display:block;font-size:210px;line-height:.98;letter-spacing:-.05em;font-weight:600}
+  .aurora .title{font-size:96px;margin-top:26px;max-width:1050px}
+  .aurora[data-scene=speak] #sky .a{transform:scale(1.25);filter:brightness(1.25)}
+  .aurora[data-scene=speak] .title{font-size:116px}
+
+  /* 3. 숨 쉬는 빛: 가운데 큰 빛 덩어리가 숨 쉬고 글은 그 위 */
+  .ember #sky .a{background:radial-gradient(42% 58% at 50% 48%,hsla(var(--h),var(--s),52%,.62),hsla(calc(var(--h) + 24),70%,34%,.36) 48%,transparent 76%)}
+  .ember #sky .b{background:radial-gradient(30% 42% at 50% 48%,rgba(3,4,7,.5),transparent 80%)}
+  .ember #stage{align-items:center;justify-content:center;text-align:center;padding:0 90px 30px}
+  .ember .label{position:absolute;top:60px;font-size:44px;opacity:.9} .ember .label b{margin-left:12px}
+  .ember .title{font-size:108px;max-width:1000px;text-shadow:0 2px 40px rgba(3,4,7,.5)}
+  .ember[data-scene=speak] #sky .a{transform:scale(1.35)}
+
+  [data-scene=speak] .label{visibility:hidden}
+  .aurora[data-scene=speak] .label{display:none}
+</style></head><body>
+<div id="sky"><i class="a"></i><i class="b"></i></div>
+<div id="stage"><div class="label"></div><div class="title"></div></div>
+<div id="foot"></div>
+<script>
+  var q=new URLSearchParams(location.search),b=document.body;b.className=q.get("look")||"horizon";b.dataset.scene=q.get("scene")||"run";
+  var S={run:["진행 중","3","현황판 화면 새로 만들기","「클로드」 하고 부르세요"],decision:["결정 필요","5","연말 할인 배너 시안 고르기","「클로드」 하고 부르세요"],speak:["","","지금 세 가지 일이 돌고 있어요","듣고 있어요"]}[b.dataset.scene];
+  document.querySelector(".label").innerHTML=S[0]+" <b>"+S[1]+"</b>";document.querySelector(".title").textContent=S[2];document.getElementById("foot").textContent=S[3];
+</script></body></html>

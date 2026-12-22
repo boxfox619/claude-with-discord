@@ -13,6 +13,7 @@ import { VoiceManager } from "./voice/voiceManager.js";
 import { startVoiceHttp } from "./voice/voiceHttp.js";
 import { HomeCam } from "./voice/homeCam.js";
 import { NightMode } from "./voice/nightMode.js";
+import { ShortTitles } from "./voice/shortTitles.js";
 import type { Server } from "http";
 import { loadApiKeys, startTokenAutoRefresh, stopTokenAutoRefresh, startBotTokenManager, stopBotTokenManager, startApiKeyMonitor, stopApiKeyMonitor } from "./services/claudeAuth.js";
 
@@ -108,6 +109,8 @@ client.once("ready", () => {
         port: voice.http_port,
         httpsPort: voice.https_port,
         guildId,
+        board: () => getConfig().voice ?? {},
+        titles: new ShortTitles(),
       });
     })
     .catch((err) => console.error("[voice] Failed to start:", err));

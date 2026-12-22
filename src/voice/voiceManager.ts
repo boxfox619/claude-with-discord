@@ -28,6 +28,12 @@ const DEFAULTS = {
 const VOICE_THREAD_NAME = "🎙️ 음성 비서";
 const THREAD_ARCHIVE_MINUTES = 10080; // 1주
 const BUSY_WAIT_MS = 20_000;
+const IDLE_POLL_MS = 100;
+const STOP_WAIT_MS = 10_000;
+const STOP_RETRY_MS = 1_500;
+const MAX_CUT_TEXTS = 3;
+const CUT_TEXT_KEEP_MS = 60_000;
+const UNHEARD_KEEP_MS = 15_000;
 const ANNOUNCE_CHARS = 300;
 const MAX_INPUT_CHARS = 2000;
 const BUSY_REPLY = "앞 일을 아직 정리하고 있어요. 잠시 뒤에 다시 말해 주세요.";
@@ -40,8 +46,18 @@ const MODEL_LIST_WAIT_MS = 3_000;
 export interface VoiceReply {
   reply: string;
   timedOut: boolean;
+  /** 새 말이 들어와 그만둔 답이다. 읽지 않는다 */
+  cancelled?: boolean;
   elapsedMs: number;
   contextTokens?: number;
+}
+
+interface AskTurn {
+  text: string;
+  cancelled: boolean;
+  /** 앞 답을 소리로 읽는 도중에 끊고 한 말 */
+  cutOff: boolean;
+  resolve: (text: string | null) => void;
 }
 
 interface PendingAsk {
@@ -59,6 +75,9 @@ export class VoiceManager {
   private readonly lastText = new Map<string, string>();
   private pendingAsk: PendingAsk | null = null;
   private askChain: Promise<unknown> = Promise.resolve();
+  private turns: AskTurn[] = [];
+  private cutTexts: { text: string; at: number }[] = []; // 답을 끊고 새로 말해서, 다음 말과 합칠 앞말
+  private unheard: { text: string; at: number } | null = null; // 방금 답을 만든 말. 소리가 나가기 전에 이어 말하면 합친다
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -99,30 +118,69 @@ export class VoiceManager {
   // ───────────── 음성 대화 ─────────────
 
   /** 말 한 번 → 답 한 번. 동시에 들어오면 차례로 처리한다 */
-  ask(text: string): Promise<VoiceReply> {
-    const run = this.askChain.then(() => this.askOnce(text));
+  ask(text: string, options: { cutOff?: boolean } = {}): Promise<VoiceReply> {
+    const turn: AskTurn = { text: text.trim().slice(0, MAX_INPUT_CHARS), cancelled: false, cutOff: Boolean(options.cutOff), resolve: () => {} };
+    this.turns = [...this.turns, turn];
+    const run = this.askChain
+      .then(() => this.askOnce(turn))
+      .finally(() => { this.turns = this.turns.filter((t) => t !== turn); });
     this.askChain = run.catch(() => undefined);
     return run;
   }
 
-  private async askOnce(rawText: string): Promise<VoiceReply> {
+  /**
+   * 하던 답을 그만둔다. keep 이면 끊긴 말을 기억했다가 다음 말과 합쳐 답한다 (생각하는 동안 말을 이어 한 경우).
+   * 이미 맡긴 일이나 보낸 글은 되돌리지 않는다.
+   */
+  cancel(keep: boolean): void {
+    const open = this.turns.filter((t) => !t.cancelled);
+    if (!keep) this.cutTexts = [];
+    if (open.length === 0) {
+      // 글은 다 만들었지만 소리를 만들던 중이라 사용자는 답을 듣지 못했다
+      if (keep && this.unheard && Date.now() - this.unheard.at < UNHEARD_KEEP_MS) this.cutTexts = [...this.cutTexts, this.unheard].slice(-MAX_CUT_TEXTS);
+      this.unheard = null;
+      return;
+    }
+    if (keep) this.cutTexts = [...this.cutTexts, ...open.map((t) => ({ text: t.text, at: Date.now() }))].slice(-MAX_CUT_TEXTS);
+    open.forEach((t) => {
+      t.cancelled = true;
+      t.resolve(null);
+    });
+    console.log(`[voice] cancelled ${open.length} turn(s)${keep ? ", merging into the next" : ""}`);
+  }
+
+  /** 방금 만든 답을 화면으로 보냈다 */
+  markDelivered(): void {
+    this.unheard = null;
+  }
+
+  /** 「클로드」가 들렸다. 뒤따르는 말이 확정되기 전에 비서를 띄워 둔다 */
+  warmUp(): void {
+    this.ensureVoiceThread()
+      .then((thread) => this.sessions.prewarmVoice(thread))
+      .catch((err) => console.error("[voice] warm-up failed:", err));
+  }
+
+  private async askOnce(turn: AskTurn): Promise<VoiceReply> {
     const startedAt = Date.now();
-    const text = rawText.trim().slice(0, MAX_INPUT_CHARS);
+    const cancelled = (): VoiceReply => ({ reply: "", timedOut: false, cancelled: true, elapsedMs: Date.now() - startedAt });
+    if (turn.cancelled) return cancelled();
     const thread = await this.ensureVoiceThread();
     this.cancelIdleCompact();
-    await this.waitUntilIdle(thread.id);
+    await this.waitUntilIdle(thread.id, () => turn.cancelled);
+    if (turn.cancelled) return cancelled();
     // 아직 앞 일(시간 초과된 턴·압축)이 안 끝났으면 대기열에 넣지 않는다 — 넣으면 이번 답이 아닌 앞 답을 읽게 된다
     if (this.sessions.getSession(thread.id)?.isProcessing) {
       return { reply: BUSY_REPLY, timedOut: true, elapsedMs: Date.now() - startedAt };
     }
 
     const announced = this.unannouncedTasks();
-    const prompt = this.buildPrompt(text, announced);
-    await thread.send(`🎙️ ${text}`).catch(() => {});
+    const prompt = this.buildPrompt(turn, announced, this.cutTexts.filter((c) => Date.now() - c.at < CUT_TEXT_KEEP_MS).map((c) => c.text));
+    this.cutTexts = [];
+    thread.send(`🎙️ ${turn.text}`).catch(() => {}); // 기록용이라 기다리지 않는다
 
-    let resolveAnswer: (text: string | null) => void = () => {};
-    const answer = new Promise<string | null>((resolve) => { resolveAnswer = resolve; });
-    const pending: PendingAsk = { started: false, resolve: resolveAnswer };
+    const answer = new Promise<string | null>((resolve) => { turn.resolve = resolve; });
+    const pending: PendingAsk = { started: false, resolve: turn.resolve };
     this.pendingAsk = pending;
     this.sessions
       .sendMessage(thread.id, thread.parentId!, this.projectPath, prompt, thread)
@@ -134,6 +192,11 @@ export class VoiceManager {
     const timeout = sleep(this.config.reply_timeout_ms).then(() => undefined);
     const result = await Promise.race([answer, timeout]);
     if (this.pendingAsk === pending) this.pendingAsk = null;
+    if (turn.cancelled) {
+      await this.stopTurn(thread.id);
+      this.scheduleIdleCompact(thread);
+      return cancelled();
+    }
     const timedOut = result === undefined;
     if (!timedOut) announced.forEach((t) => this.store.update(t.id, { announced: true }));
     this.scheduleIdleCompact(thread);
@@ -142,16 +205,32 @@ export class VoiceManager {
     const reply = timedOut ? TIMEOUT_REPLY : spoken || "답을 받지 못했어요. 디스코드를 확인해 주세요.";
     const contextTokens = this.sessions.getSession(thread.id)?.contextTokens;
     const elapsedMs = Date.now() - startedAt;
+    this.unheard = { text: turn.text, at: Date.now() };
     console.log(`[voice] reply in ${elapsedMs}ms (timedOut=${timedOut}, context=${contextTokens ?? "?"} tokens)`);
     return { reply, timedOut, elapsedMs, contextTokens };
   }
 
-  private buildPrompt(text: string, finished: VoiceTask[]): string {
+  /** 끊으라는 신호가 턴이 시작되기 직전에 닿으면 무시되므로, 멈출 때까지 다시 보낸다 */
+  private async stopTurn(threadId: string): Promise<void> {
+    const deadline = Date.now() + STOP_WAIT_MS;
+    while (this.sessions.getSession(threadId)?.isProcessing && Date.now() < deadline) {
+      await this.sessions.interruptVoice();
+      const retryAt = Date.now() + STOP_RETRY_MS;
+      while (this.sessions.getSession(threadId)?.isProcessing && Date.now() < retryAt) await sleep(IDLE_POLL_MS);
+    }
+  }
+
+  private buildPrompt({ text, cutOff }: AskTurn, finished: VoiceTask[], cutTexts: string[]): string {
     const now = new Date().toLocaleString("ko-KR", { timeZone: "Asia/Seoul", dateStyle: "full", timeStyle: "short" });
     const parts = [`[지금 ${now}]`];
     if (finished.length > 0) {
       const lines = finished.map((t) => `- #${t.id} 「${t.title}」(${t.status}): ${(t.lastReply ?? "").slice(0, ANNOUNCE_CHARS)}`);
       parts.push(`[그 사이 끝난 맡긴 일]\n${lines.join("\n")}`);
+    }
+    if (cutTexts.length > 0) {
+      parts.push(`[답을 듣기 전에 이어서 말함]\n앞말: ${cutTexts.map((t) => `「${t}」`).join(" ")}\n앞말에 답하던 것은 끊겼다. 아래 새 말과 합쳐 한 번에 답하라. 앞말로 이미 한 일(맡기기, 글 보내기)은 되풀이하지 말고, 했는지 불확실하면 list_tasks 로 확인하라. 새 말이 앞말을 바꾸거나 취소하는 뜻이면 새 말을 따른다.`);
+    } else if (cutOff) {
+      parts.push("[네가 말하는 도중에 끊고 말함. 앞 답을 끝까지 듣지 않았다]");
     }
     parts.push(text);
     return parts.join("\n\n");
@@ -161,9 +240,9 @@ export class VoiceManager {
     return this.store.all().filter((t) => !t.announced && (t.status === "done" || t.status === "failed"));
   }
 
-  private async waitUntilIdle(threadId: string): Promise<void> {
+  private async waitUntilIdle(threadId: string, isCancelled: () => boolean): Promise<void> {
     const deadline = Date.now() + BUSY_WAIT_MS;
-    while (this.sessions.getSession(threadId)?.isProcessing && Date.now() < deadline) await sleep(300);
+    while (this.sessions.getSession(threadId)?.isProcessing && Date.now() < deadline && !isCancelled()) await sleep(IDLE_POLL_MS);
   }
 
   private onSessionMessage(threadId: string, role: "user" | "assistant" | "system", content: string): void {

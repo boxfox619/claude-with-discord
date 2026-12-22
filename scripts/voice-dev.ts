@@ -9,12 +9,34 @@ import { startVoiceHttp } from "../src/voice/voiceHttp.js";
 import { HomeCam } from "../src/voice/homeCam.js";
 import { NightMode } from "../src/voice/nightMode.js";
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const REPLY_DELAY_MS = Number(process.env.REPLY_DELAY_MS) || 0; // 생각하는 동안의 화면과 끼어들기를 볼 때 늘린다
+let turn = 0;
+let cut: string[] = [];
+let current: string | null = null;
 const manager = {
-  ask: async (text: string) => (console.log("[dev] ask", text), {
-    reply: `점검용 답이에요. ${text} 라고 들었어요. 긴 답을 토막으로 나눠 읽는지 보려고 문장을 더 붙였어요. 이 문장이 끊기지 않고 이어서 들리면 정상이에요.`,
-    timedOut: false,
-    elapsedMs: 0,
-  }),
+  ask: async (text: string, options: { cutOff?: boolean } = {}) => {
+    const id = ++turn;
+    const said = [...cut, text].join(" / ");
+    cut = [];
+    current = said;
+    console.log("[dev] ask", said, options);
+    await sleep(REPLY_DELAY_MS);
+    if (id !== turn) return { reply: "", timedOut: false, cancelled: true, elapsedMs: 0 };
+    current = null;
+    return {
+      reply: `점검용 답이에요. ${said} 라고 들었어요. 긴 답을 토막으로 나눠 읽는지 보려고 문장을 더 붙였어요. 이 문장이 끊기지 않고 이어서 들리면 정상이에요.`,
+      timedOut: false,
+      elapsedMs: REPLY_DELAY_MS,
+    };
+  },
+  cancel: (keep: boolean) => {
+    console.log("[dev] cancel", keep);
+    cut = keep && current ? [current] : [];
+    current = null;
+    turn++;
+  },
+  warmUp: () => console.log("[dev] warm-up"),
 };
 // 디스코드 없이 돈다. 외출 상태와 움직임 영상은 이 폴더의 data/ 에 따로 남는다
 const homeCam = new HomeCam({ channels: { fetch: async () => null } } as never, "0");
