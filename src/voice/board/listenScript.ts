@@ -275,8 +275,8 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     var item = queue.shift(), before = pending;
     // 보내기를 미뤄 둔 명령이 있으면 그 뒤에 이어 붙여 통째로 다시 받아 적는다
     if (before) { item = join(before.item, item); while (queue.length && item.ms < MAX_COMMAND_MS) item = join(item, queue.shift()); }
-    // 명령을 이미 알아들은 뒤에는 이어 붙인 소리에서 「클로드」를 놓쳐도 명령으로 받는다
-    var follow = before && (before.command || before.follow) ? 1 : !before && (busy || Date.now() < followUntil + item.ms + 1500) ? 1 : 0;
+    // 명령을 이미 알아들은 뒤에는 이어 붙인 소리에서 「클로드」를 놓쳐도 명령으로 받는다 (2). 부름 없는 새 말(1)은 사용자 목소리일 때만 Mac 이 명령으로 준다
+    var follow = before && (before.command || before.follow) ? 2 : !before && (busy || Date.now() < followUntil + item.ms + 1500) ? 1 : 0;
     var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, HEAR_TIMEOUT_MS), sentGen = gen;
     sending = true;
     fetch("/voice/board/hear?follow=" + follow, {
@@ -298,10 +298,10 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
         if (document.visibilityState !== "visible" || sentGen !== gen) return idle();
         if (!before && item.during && turn && turn.answered && sameAsReply(d.heard || "", turn.text)) { echo.forget(); idle(); return pump(); }
         if (d.wake && item.top) callVoice = callVoice ? (callVoice + item.top) / 2 : item.top;
-        // 부름 없이 멀리서 작게 들린 말은 나에게 한 말이 아니다
-        if (!before && !d.wake && item.top < callVoice * FAR_VOICE) { idle(); return pump(); }
-        // 주변에 말소리가 이어지는 동안(TV)에는 답을 끊으려면 이름을 부르거나 「그만」이라고 해야 한다
-        if (!before && item.deaf && !d.wake && !d.end) { idle(); return pump(); }
+        // 부름 없이 멀리서 작게 들린 말은 나에게 한 말이 아니다 (목소리가 사용자로 확인되면 작아도 받는다)
+        if (!before && !d.wake && !d.mine && item.top < callVoice * FAR_VOICE) { idle(); return pump(); }
+        // 주변에 말소리가 이어지는 동안(TV)에는 답을 끊으려면 이름을 부르거나 「그만」이라고 해야 한다 (사용자 목소리로 확인된 말은 받는다)
+        if (!before && item.deaf && !d.wake && !d.end && !d.mine) { idle(); return pump(); }
         if (before || d.command || d.end || (d.wake && item.cut)) {
           var command = d.command || (before ? before.command : "");
           // 이어진 소리에 새 말이 없었으면(기침·잡음) 원래 말이 끝난 때부터 센다. 그런 소리가 길게 이어지거나 되풀이되면 더 기다리지 않는다

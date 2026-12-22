@@ -8,7 +8,8 @@
  * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
  *   ?parts=1 이면 첫 문장 소리만 주고(X-Reply-Id, X-Reply-Parts), 나머지는 GET /voice/board/reply.mp3?id=&part= 로 이어 받는다
  * GET /voice/board/away  외출 모드인지 (Bearer <명령 열쇠>. 집이 비었는지라 주소에 남는 현황판 열쇠로는 주지 않는다)
- * POST /voice/board/hear?follow=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command"}
+ * POST /voice/board/hear?follow=0|1|2  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command", "mine"}
+ *   follow 1 은 부름 없이 들린 새 말(사용자 목소리만 받는다), 2 는 이미 받은 명령에 이어 붙인 소리
  * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
  * GET /voice/board/test.mp3  점검 소리 (아이패드 스피커로 틀어 마이크로 다시 듣게 한다)
  * POST /voice/board/away {"on": false}  화면의 「집에 왔어요」 (Bearer <명령 열쇠>. 끄기만 된다)
@@ -113,7 +114,7 @@ interface VoiceHttpOptions {
   /** 현황판에 크게 띄울 짧은 제목을 붙인다 */
   titles?: Pick<ShortTitles, "apply">;
   /** 물을 때마다 읽는다 (설정을 바꾸면 봇을 다시 띄우지 않아도 화면이 따라간다) */
-  board?: () => Pick<VoiceConfig, "board_rotate_seconds" | "talk_seconds">;
+  board?: () => Pick<VoiceConfig, "board_rotate_seconds" | "talk_seconds" | "voice_match">;
   host?: string;
   port?: number;
   httpsPort?: number;
@@ -390,7 +391,7 @@ export function startVoiceHttp(
     res.sendFile(path, { cacheControl: false });
   });
 
-  const hearing = new Hearing();
+  const hearing = new Hearing(() => options.board?.() ?? {});
   let testSound: { id: number; parts: Buffer[]; volume: number; force: boolean } | null = null;
   const playableTest = () => (testSound && Date.now() - testSound.id < TEST_SOUND_MS && (testSound.force || !night.status().on) ? testSound : null);
   app.post(
@@ -404,7 +405,7 @@ export function startVoiceHttp(
         return;
       }
       hearing
-        .hear(wav, req.query.follow === "1")
+        .hear(wav, req.query.follow === "1" ? "yes" : req.query.follow === "2" ? "joined" : "no")
         .then((heard) => {
           if (!heard) {
             res.status(429).json({ error: "받아 적기가 밀려 있습니다" });
@@ -415,6 +416,7 @@ export function startVoiceHttp(
             heard: heard.text,
             wake: heard.wake,
             command: heard.command,
+            mine: heard.mine === true,
             quiet: parseNightCommand(heard.command) === true,
             // 이어 듣는 중의 「끝」 한 글자는 너무 짧아 명령으로 잡히지 않으므로 들은 말 전체로 본다
             end: isEndCommand(heard.command || (heard.follow ? heard.text : "")),

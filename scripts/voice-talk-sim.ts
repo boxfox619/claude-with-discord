@@ -1,11 +1,13 @@
 /**
  * 현황판에서 주고받는 흐름(이어 말하기·끼어들기·대화 모드·「그만」·화면 고정)을 아이패드 없이 확인한다. 말소리는 edge-tts 로 만들어 둔 16kHz 모노 WAV 를 쓴다.
  *   npx tsx scripts/voice-talk-sim.ts <소리 폴더> [시나리오 이름]...
+ * 「TV:」로 시작하는 시나리오는 목소리를 가려야 맞는다. 사용자 말에 쓴 목소리를 등록해 둔 폴더(data/voice-print.json)에서 돌리고, 등록이 없으면 건너뛴다.
  * 폴더에 ask·more·cut·next·end·view·tv·wake(사용자 말, s_ 를 앞에 붙임)와 r16.wav(긴 답), s_short.wav(짧은 답)가 있어야 한다.
  */
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { RATE, runBoard, type Reply, type SimEvent } from "./lib/board-sim.js";
+import { PRINT_PATH } from "../src/voice/voicePrint.js";
 
 const [dir, ...only] = process.argv.slice(2);
 const NOISE = 0.00004;
@@ -45,6 +47,13 @@ const SCENES: Record<string, Scene> = {
   답중계속TV소리: { seconds: 75, say: [[1, "ask"], ...Array.from({ length: 15 }, (_, i): [number, string, number] => [14 + i * 4, "tv", 0.3])], reply: () => longReply(2500), check: (e) => kinds(e) === "ask" && e.filter((x) => x.type === "play").length <= 3 && has(e, "stop") },
   부르기만하고잡음: { seconds: 45, say: [[1, "wake"], ...Array.from({ length: 5 }, (_, i): [number, string, number] => [8 + i * 4, "tv", 0.25])], reply: () => null, check: (e) => kinds(e) === "" && has(e, "화면:done") },
   작은TV소리: { seconds: 40, say: [[1, "ask"], [17, "tv", 0.2]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" },
+  "TV:생각하는중": { seconds: 45, say: [[1, "ask"], [9, "tv"], [16, "tv"]], reply: () => shortReply(20000), check: (e) => kinds(e) === "ask" && !has(e, "stop") },
+  "TV:생각중이어말하기": { seconds: 45, say: [[1, "ask"], [9, "tv"], [17, "more"]], reply: (_, n) => (n === 1 ? longReply(25000) : shortReply(1500)), check: (e) => kinds(e) === "ask,ask+merge" && /결정/.test(asks(e)[1].text) && !/서울|기온/.test(asks(e)[1].text) },
+  "TV:답한뒤": { seconds: 45, say: [[1, "ask"], [17, "tv"], [24, "tv"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" },
+  "TV:답한뒤섞여말하기": { seconds: 45, say: [[1, "ask"], [17, "tv"], [23.5, "next"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask,ask" && /모[레래]/.test(asks(e)[1].text) && !/서울|기온/.test(asks(e)[1].text) },
+  "TV:말끝에붙은소리": { seconds: 45, say: [[1, "ask"], [5.2, "tv"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" && !/서울|기온/.test(asks(e)[0].text) },
+  "TV:부르기만함": { seconds: 45, say: [[1, "wake"], [6, "tv"]], reply: () => null, check: (e) => kinds(e) === "" && has(e, "화면:done") },
+  "TV:답중끼어들기": { seconds: 60, learned: "right", say: [[1, "ask"], [13, "tv"], [20, "tv"], [27, "cut"]], reply: (_, n) => (n === 1 ? longReply(2500) : shortReply(1500)), check: (e) => /^ask,ask/.test(kinds(e)) && asks(e).length === 2 && /날씨/.test(asks(e)[1].text) && !/서울|기온/.test(asks(e)[1].text) },
 };
 
 const quiet = (seconds: number) => Float32Array.from({ length: seconds * RATE }, () => (Math.random() - 0.5) * 2 * NOISE);
@@ -70,6 +79,7 @@ function addVoice(mic: Float32Array, at: number, file: string, scale = 1): void 
 
 for (const [name, scene] of Object.entries(SCENES)) {
   if (only.length && !only.includes(name)) continue;
+  if (name.startsWith("TV:") && !existsSync(PRINT_PATH)) { console.log(`--  ${name} (목소리 등록이 없어 건너뜀)`); continue; }
   const mic = quiet(scene.seconds);
   for (const [at, file, scale] of scene.say) addVoice(mic, at, file, scale);
   const storage = scene.learned ? await learnedStorage(scene.learned) : undefined;

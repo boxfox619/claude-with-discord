@@ -40,6 +40,19 @@ module.exports = {
       min_uptime: "5s",
       restart_delay: 5000,
     },
+    {
+      // 받아 적은 말이 사용자 목소리인지 보려고 목소리 특징을 뽑는 서버 (src/voice/voicePrint.ts 가 부른다). 이 Mac 안에서만 연다
+      // 목소리 등록은 scripts/voice-enroll.ts. 이 서버가 꺼져 있거나 등록이 없으면 목소리를 보지 않고 받는다
+      name: "voice-print",
+      script: "dist/voice/voicePrintServer.js",
+      cwd: "/Volumes/T7/projects/claude-with-discord",
+      exec_mode: "fork",
+      autorestart: true,
+      watch: false,
+      max_memory_restart: "400M",
+      min_uptime: "5s",
+      restart_delay: 5000,
+    },
   ],
   deploy: {
     production: {

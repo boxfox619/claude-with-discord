@@ -88,6 +88,9 @@ export interface VoiceConfig {
   night_end?: string;              // 꺼지는 시각 (기본 07:00). 시작과 같으면 저절로 켜지지 않는다
   board_rotate_seconds?: number;   // 현황판이 다음 화면으로 넘어가는 간격 (기본 9초)
   talk_seconds?: number;           // 답한 뒤 다시 부르지 않아도 듣고 있는 시간 (기본 25초)
+  // 부름 없이 이어 한 말은 등록한 목소리와 이만큼 닮아야 받고, 사용자 말에 섞인 덜 닮은 문장은 뺀다.
+  // 기본 0.35. TV 소리가 들어오면 올리고 내 말이 무시되면 내린다. 0 이면 목소리를 보지 않는다
+  voice_match?: number;
   home_cam_webhook_id?: string;    // 외출 모드를 켜고 끌 수 있는 웹후크 (아이폰 단축어 자동화)
 }
 
