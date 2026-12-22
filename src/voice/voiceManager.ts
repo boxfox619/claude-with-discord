@@ -14,9 +14,11 @@ import { VOICE_SYSTEM_PROMPT } from "./voicePrompt.js";
 
 const DEFAULTS = {
   model: "claude-sonnet-5-5",
-  auto_compact_window: 100_000,
+  // 기본 문맥만 5만 토큰쯤이라 기준이 10만이면 도구를 쓰는 질문마다 요약이 걸려 답이 15~50초 늦었다(12-22 실측).
+  // 말하는 중에는 요약이 걸리지 않게 넉넉히 두고, 줄이는 일은 조용할 때 하는 미리 압축에 맡긴다
+  auto_compact_window: 200_000,
   idle_compact_after_ms: 5 * 60_000,
-  idle_compact_min_tokens: 65_000,
+  idle_compact_min_tokens: 90_000,
   max_running_tasks: 3,
   reply_timeout_ms: 50_000,
 };
