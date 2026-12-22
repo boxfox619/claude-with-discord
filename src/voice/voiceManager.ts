@@ -269,7 +269,8 @@ export class VoiceManager {
       return `지금 ${this.config.max_running_tasks}개가 돌고 있어 작업 #${id} 은 하나가 끝난 뒤 다시 보내야 합니다.`;
     }
     this.store.update(id, { status: "running", announced: false, finishedAt: undefined });
-    await this.restoreWorkerModel(task);
+    // 알림 글 전송이 실패해도 모델은 이미 걸려 있으므로 후속 지시는 그대로 보낸다
+    await this.restoreWorkerModel(task).catch((err) => console.error(`[voice] Task #${id} model restore:`, err));
     return this.sendToThread(task.threadId, message);
   }
 
