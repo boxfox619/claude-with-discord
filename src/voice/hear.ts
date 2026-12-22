@@ -19,7 +19,7 @@ const CLIP_KEEP = 30; // 부른 말이 어떻게 들렸는지 보려고 「클�
 const OTHER_TEXT_CHARS = 40; // 부르지 않은 말은 앞머리만 기억한다 (집 안 대화를 남기지 않으려고)
 const REPORT_FIELDS = ["build", "state", "ctx", "mic", "rate", "floor", "peak", "sent", "heard", "error", "app", "mic_set", "played", "play_peak", "timing"];
 const REPORT_TEXT_CHARS = 120;
-const MIXED_BEFORE_CHARS = 4;
+const MIXED_BEFORE_CHARS = 8; // 「있잖아」「여보세요」 같은 짧은 앞말은 섞인 말로 보지 않는다
 const CLIP_DIR = resolve(process.cwd(), "data", "voice-heard");
 
 // 낱말로 떨어져 있을 때만 부름으로 본다 (클로즈업·클로드가 같은 말은 아니다)

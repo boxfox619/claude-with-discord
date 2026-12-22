@@ -213,7 +213,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var AC = window.AudioContext || window.webkitAudioContext;
   var away = false, busy = 0, seq = 0, hideTimer = 0, followTimer = 0;
   var ctx = null, stream = null, nodes = [], starting = false, lastFrameAt = 0, micError = "", hearError = "";
-  var chunkNo = 0, held = null, heldTimer = 0, cancelReply = null;
+  var chunkNo = 0, held = null, heldTimer = 0, cancelReply = null, gen = 0;
   var floor = 0.002, steady = 0, recent = [], voicedRun = 0, speaking = false, seg = [], segMs = 0, voicedMs = 0, silenceMs = 0, segLevel = 0, pre = [], preMs = 0;
   var gateUntil = 0, followUntil = 0, deadMs = 0, queue = [], sending = false, sent = 0, lastHeard = "", peak = 0, playPeak = 0, played = 0, lastTiming = "", source = null, testSeen = 0;
 
@@ -247,6 +247,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     nodes = [];
     if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
     stream = null; pre = []; preMs = 0; queue = []; held = null; clearTimeout(heldTimer);
+    recent = []; steady = 0; gen++;
     resetSeg();
   }
   function wakeSound() {
@@ -309,7 +310,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
       var low = recent[0], total = 0;
       for (i = 0; i < STEADY_FRAMES; i++) { total += recent[i]; if (recent[i] < low) low = recent[i]; }
       // 말이 얹히면 고르지 않게 보이지만 소음은 그대로 깔려 있다. 소리가 확 줄 때까지는 마지막 소음 크기를 기준으로 둔다
-      if (low > total / STEADY_FRAMES * STEADY_RATIO) steady = total / STEADY_FRAMES;
+      // 말하는 중에는 기준을 올리지 않는다 (길게 이어지는 말을 소음으로 삼아 중간에 끊지 않게)
+      if (low > total / STEADY_FRAMES * STEADY_RATIO) { if (!speaking || total / STEADY_FRAMES < steady) steady = total / STEADY_FRAMES; }
       else if (level < steady * STEADY_RATIO) steady = 0;
     }
     var voiced = level > Math.max(steady ? steady * OVER_STEADY : floor * OVER_FLOOR, MIN_LEVEL);
@@ -327,7 +329,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     seg.push(pcm); segMs += ms; segLevel += level;
     if (voiced) { voicedMs += ms; silenceMs = 0; } else silenceMs += ms;
     if (silenceMs < END_SILENCE_MS && segMs < MAX_SEG_MS) return;
-    var done = { chunks: seg, ms: segMs, endAt: Date.now(), cut: segMs >= MAX_SEG_MS }, enough = voicedMs >= MIN_VOICED_MS;
+    var done = { chunks: seg, ms: segMs, endAt: Date.now(), cut: segMs >= MAX_SEG_MS && silenceMs < END_SILENCE_MS }, enough = voicedMs >= MIN_VOICED_MS;
     if (done.cut) {
       // 끊이지 않는 소리(TV)는 길이로 끊되, 끝부분을 다음 조각 앞에 다시 붙인다
       pre = []; preMs = 0;
@@ -335,13 +337,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
       pre.carry = CARRY_MS;
     }
     resetSeg();
-    if (held && enough) {
-      // 앞 조각이 「클로드」 뒤에서 끊겼다. 겹친 부분을 빼고 이어 붙여 한 번에 받아 적게 한다
-      var lastNo = held.chunks[held.chunks.length - 1].no, joined = held.chunks.slice();
-      for (i = 0; i < done.chunks.length; i++) if (done.chunks[i].no > lastNo) joined.push(done.chunks[i]);
-      done = { chunks: joined, ms: held.ms + done.ms, endAt: done.endAt, cut: false };
-      held = null; clearTimeout(heldTimer);
-    }
+    if (held && enough) { done = join(held, done); held = null; clearTimeout(heldTimer); }
     if (enough) { queue.push(done); if (queue.length > 2) queue.shift(); pump(); }
     idle();
   }
@@ -381,7 +377,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     if (busy) { queue = []; return; }
     // 말을 시작한 때가 기다리는 시간 안이었으면 이어 말한 것으로 본다 (긴 말은 끝날 때 이미 시간이 지나 있다)
     var item = queue.shift(), follow = Date.now() < followUntil + item.ms + 1500 ? 1 : 0;
-    var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, HEAR_TIMEOUT_MS);
+    var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, HEAR_TIMEOUT_MS), sentGen = gen;
     sending = true;
     fetch("/voice/board/hear?follow=" + follow + (item.cut ? "&cut=1" : ""), {
       method: "POST",
@@ -398,9 +394,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
       .then(function (d) {
         sending = false; sent++; hearError = ""; lastHeard = (d.heard || "").slice(0, 200);
         // 받아 적는 사이에 외출하거나 화면이 내려갔으면 답하지 않는다
-        if (away || document.visibilityState !== "visible") return idle();
+        if (away || document.visibilityState !== "visible" || sentGen !== gen) return idle();
         if (d.hold) { hold(item); idle(); return pump(); }
-        if (d.command) { followUntil = 0; queue = []; beep(880); return ask(d.command, { end: item.endAt - END_SILENCE_MS, heard: Date.now() }); }
+        if (d.command) { followUntil = 0; queue = []; held = null; clearTimeout(heldTimer); beep(880); return ask(d.command, { end: item.endAt - END_SILENCE_MS, heard: Date.now() }); }
         if (d.wake) waitMore();
         idle(); pump();
       })
@@ -413,7 +409,15 @@ export const WORK_BOARD_HTML = `<!doctype html>
       });
   }
   // 길이로 끊은 조각에 「클로드」가 들었으면 명령이 잘렸을 수 있다. 다음 조각과 합쳐 다시 보내고, 이어지는 말이 없으면 그대로 보낸다
+  function join(first, next) {
+    // 겹쳐 둔 부분(같은 번호)을 빼고 이어 붙여 한 번에 받아 적게 한다
+    var lastNo = first.chunks[first.chunks.length - 1].no, joined = first.chunks.slice(), k;
+    for (k = 0; k < next.chunks.length; k++) if (next.chunks[k].no > lastNo) joined.push(next.chunks[k]);
+    return { chunks: joined, ms: first.ms + next.ms, endAt: next.endAt, cut: false };
+  }
   function hold(item) {
+    // 받아 적는 사이에 다음 조각이 이미 끝나 줄 서 있으면 그것과 바로 합친다
+    if (queue.length) { queue[0] = join(item, queue[0]); return; }
     held = item;
     clearTimeout(heldTimer);
     heldTimer = setTimeout(function flush() {
@@ -492,13 +496,15 @@ export const WORK_BOARD_HTML = `<!doctype html>
           playPeak = 0; played++;
           lastTiming = "hear=" + (t.heard - t.end) + " ask=" + (t.reply - t.heard) + " play=" + (Date.now() - t.reply) + " total=" + (Date.now() - t.end);
           source = playBuffer(decoded, REPLY_GAIN, done);
-          cancelReply = done; // 답이 길면 화면을 눌러 끊는다
+          cancelReply = done;
+          setPill("busy", "답하는 중 · 누르면 멈춰요");
           // 재생 중에 전화·Siri 가 끼어들면 끝 신호가 안 온다
           endTimer = setTimeout(done, decoded.duration * 1000 + 2000);
         });
     }
     setPill("busy", "생각 중…");
     show(command, "");
+    pre = []; preMs = 0; // 겹쳐 두려던 앞말 끝이 답 뒤의 새 말에 붙지 않게
     var askTimer = setTimeout(function () { ctl.abort(); }, ASK_TIMEOUT_MS);
     fetch("/voice/board/ask", {
       method: "POST",
@@ -586,7 +592,6 @@ export const WORK_BOARD_HTML = `<!doctype html>
 
   // 소리가 막혀 있거나 마이크가 꺼져 있으면 화면을 한 번 눌러 푼다
   function nudge() {
-    if (cancelReply) return cancelReply();
     if (micError) { micError = ""; return start(); }
     if (!live()) return start();
     if (ctx && ctx.state !== "running") ctx.resume().then(idle, idle);
@@ -594,6 +599,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   document.addEventListener("touchend", nudge);
   document.addEventListener("click", nudge);
   pill.addEventListener("click", function () {
+    if (cancelReply) return cancelReply(); // 답이 길면 알약을 눌러 끊는다
     if (talkKey()) return;
     var k = (prompt("음성 명령 열쇠를 넣어 주세요") || "").trim();
     if (!k) return;
