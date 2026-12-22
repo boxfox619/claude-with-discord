@@ -6,6 +6,7 @@
  * GET /voice/board       아이패드 작업 현황판 화면(빈 껍데기, 열쇠는 ?k= 로 한 번 받아 기기에 저장)
  * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>. boardKey() 참고)
  * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
+ *   ?parts=1 이면 첫 문장 소리만 주고(X-Reply-Id, X-Reply-Parts), 나머지는 GET /voice/board/reply.mp3?id=&part= 로 이어 받는다
  * GET /voice/board/away  외출 모드인지 (Bearer <명령 열쇠>. 집이 비었는지라 주소에 남는 현황판 열쇠로는 주지 않는다)
  * POST /voice/board/hear?follow=0|1&cut=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command", "hold"?}
  * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
@@ -23,7 +24,7 @@ import type { Server } from "http";
 import { createServer as createHttpsServer } from "https";
 import { existsSync, readFileSync } from "fs";
 import { resolve } from "path";
-import { createHash, timingSafeEqual } from "crypto";
+import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
 import { boardKey, boardTalkKey, readWorkBoard } from "./workBoard.js";
@@ -46,6 +47,28 @@ const MAX_TEST_UPLOAD = "4mb";
 const BOARD_BUILD = createHash("sha1").update(WORK_BOARD_HTML).digest("hex").slice(0, 10);
 const BOARD_HTML = WORK_BOARD_HTML.replace("__BUILD__", BOARD_BUILD);
 const MAX_TEXT_CHARS = 2000;
+const REPLY_KEEP_MS = 5 * 60_000;
+const FIRST_PIECE_CHARS = 12; // 첫 토막은 짧게 (빨리 읽기 시작하려고)
+const NEXT_PIECE_CHARS = 60;
+const MAX_PIECES = 6;
+
+/** 읽을 글을 문장 단위 토막으로 나눈다. 너무 짧은 문장은 다음 문장과 붙인다 */
+export function splitForSpeech(text: string): string[] {
+  // 문장 끝 부호 뒤에 빈칸이 올 때만 끊는다 (3.5도 같은 소수점은 끊지 않는다)
+  const sentences = text.split(/(?<=[.!?])\s+/);
+  const pieces: string[] = [];
+  let current = "";
+  for (const sentence of sentences) {
+    current += (current ? " " : "") + sentence;
+    const enough = current.trim().length >= (pieces.length === 0 ? FIRST_PIECE_CHARS : NEXT_PIECE_CHARS);
+    if (enough && pieces.length < MAX_PIECES - 1) {
+      pieces.push(current.trim());
+      current = "";
+    }
+  }
+  if (current.trim()) pieces.push(current.trim());
+  return pieces.length > 0 ? pieces : [text];
+}
 const MIN_TOKEN_LENGTH = 24;
 const MAX_HEADER_CHARS = 800; // 한글은 URL 인코딩하면 9배로 커진다
 
@@ -108,6 +131,9 @@ export function startVoiceHttp(
     res.json(board);
   });
 
+  // 여러 토막으로 나눈 답의 뒷부분 소리. 화면이 이어서 가져간다
+  const replySounds = new Map<string, { at: number; sounds: Promise<Buffer | null>[] }>();
+
   async function answer(req: express.Request, res: express.Response): Promise<void> {
     const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
     if (!text || text.length > MAX_TEXT_CHARS) {
@@ -121,14 +147,26 @@ export function startVoiceHttp(
         return;
       }
       const ttsStartedAt = Date.now();
-      const audio = await generateAudio(extractTextForTTS(result.reply));
-      console.log(`[voice] tts in ${Date.now() - ttsStartedAt}ms (${result.reply.length}자)`);
+      const spoken = extractTextForTTS(result.reply);
+      // 현황판 화면(parts=1)에는 첫 문장 소리부터 주고 나머지는 이어서 가져가게 한다. 긴 답을 통째로 만들면 10초 넘게 조용하다
+      const pieces = req.query.parts === "1" ? splitForSpeech(spoken) : [spoken];
+      const sounds = pieces.map((piece) => generateAudio(piece).catch(() => null));
+      const audio = await sounds[0];
+      console.log(`[voice] tts first ${Date.now() - ttsStartedAt}ms (${result.reply.length}자, ${pieces.length}토막)`);
       if (!audio) {
         res.json(result);
         return;
       }
       res.setHeader("Content-Type", "audio/mpeg");
       res.setHeader("X-Reply-Text", encodeURIComponent(result.reply.slice(0, MAX_HEADER_CHARS)));
+      if (pieces.length > 1) {
+        const id = randomUUID();
+        const now = Date.now();
+        for (const [key, value] of replySounds) if (now - value.at > REPLY_KEEP_MS) replySounds.delete(key);
+        replySounds.set(id, { at: now, sounds });
+        res.setHeader("X-Reply-Id", id);
+        res.setHeader("X-Reply-Parts", String(pieces.length));
+      }
       res.send(audio);
     } catch (err) {
       console.error("[voice] ask failed:", err);
@@ -151,6 +189,21 @@ export function startVoiceHttp(
     if (isValidToken(req.header("authorization"), talkKey)) return next();
     res.status(401).json({ error: "unauthorized" });
   };
+  app.get("/voice/board/reply.mp3", requireTalkKey, (req, res) => {
+    const sound = replySounds.get(String(req.query.id))?.sounds[Number(req.query.part)];
+    if (!sound) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    sound.then((audio) => {
+      if (!audio) {
+        res.status(404).json({ error: "not found" });
+        return;
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.type("audio/mpeg").send(audio);
+    });
+  });
   app.get("/voice/board/away", requireTalkKey, (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.json({ away: homeCam.isAway() });

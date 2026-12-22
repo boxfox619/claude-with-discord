@@ -483,6 +483,24 @@ export const WORK_BOARD_HTML = `<!doctype html>
       // 소리 재생이 막히면 끝 신호가 안 올 수 있다
       endTimer = setTimeout(done, Math.min(text.length * 250 + 5000, 90000));
     }
+    // 긴 답은 토막으로 온다. 첫 토막을 읽는 동안 나머지를 받아 두었다가 이어 읽는다
+    var replyId = "", parts = 1, rest = [], at = 0;
+    function next(k) {
+      if (busy !== id || k !== at + 1) return; // 끝 신호와 타이머가 둘 다 와도 한 번만 넘어간다
+      at = k;
+      clearTimeout(endTimer);
+      if (k >= parts) return done();
+      rest[k - 1].then(function (blob) {
+        if (busy !== id) return;
+        if (!blob) return done();
+        return decode(blob).then(function (decoded) { if (busy === id) start(decoded, k); });
+      }).catch(done);
+    }
+    function start(decoded, k) {
+      source = playBuffer(decoded, REPLY_GAIN, function () { next(k + 1); });
+      // 재생 중에 전화·Siri 가 끼어들면 끝 신호가 안 온다
+      endTimer = setTimeout(function () { next(k + 1); }, decoded.duration * 1000 + 2000);
+    }
     function play(blob) {
       if (!ctx) return Promise.reject(new Error("no audio"));
       var waited = new Promise(function (ok) { setTimeout(ok, 800); });
@@ -495,18 +513,16 @@ export const WORK_BOARD_HTML = `<!doctype html>
           if (busy !== id) return;
           playPeak = 0; played++;
           lastTiming = "hear=" + (t.heard - t.end) + " ask=" + (t.reply - t.heard) + " play=" + (Date.now() - t.reply) + " total=" + (Date.now() - t.end);
-          source = playBuffer(decoded, REPLY_GAIN, done);
           cancelReply = done;
           setPill("busy", "답하는 중 · 누르면 멈춰요");
-          // 재생 중에 전화·Siri 가 끼어들면 끝 신호가 안 온다
-          endTimer = setTimeout(done, decoded.duration * 1000 + 2000);
+          start(decoded, 0);
         });
     }
     setPill("busy", "생각 중…");
     show(command, "");
     pre = []; preMs = 0; // 겹쳐 두려던 앞말 끝이 답 뒤의 새 말에 붙지 않게
     var askTimer = setTimeout(function () { ctl.abort(); }, ASK_TIMEOUT_MS);
-    fetch("/voice/board/ask", {
+    fetch("/voice/board/ask?parts=1", {
       method: "POST",
       headers: { Authorization: "Bearer " + talkKey(), "Content-Type": "application/json" },
       body: JSON.stringify({ text: command }),
@@ -518,6 +534,13 @@ export const WORK_BOARD_HTML = `<!doctype html>
         var type = r.headers.get("Content-Type") || "";
         if (type.indexOf("json") >= 0) return r.json().then(function (d) { replyText = d.reply || ""; return null; });
         replyText = decodeURIComponent(r.headers.get("X-Reply-Text") || "");
+        replyId = r.headers.get("X-Reply-Id") || "";
+        parts = replyId ? Number(r.headers.get("X-Reply-Parts")) || 1 : 1;
+        for (var k = 1; k < parts; k++) {
+          rest.push(fetch("/voice/board/reply.mp3?id=" + replyId + "&part=" + k, { headers: { Authorization: "Bearer " + talkKey() }, signal: ctl.signal })
+            .then(function (p) { return p.ok ? p.blob() : null; })
+            .catch(function () { return null; }));
+        }
         return r.blob();
       })
       .then(function (audio) {

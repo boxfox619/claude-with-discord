@@ -8,7 +8,11 @@ import "../src/env.js";
 import { startVoiceHttp } from "../src/voice/voiceHttp.js";
 
 const manager = {
-  ask: async (text: string) => ({ reply: `점검용 답이에요. ${text} 라고 들었어요.`, timedOut: false, elapsedMs: 0 }),
+  ask: async (text: string) => ({
+    reply: `점검용 답이에요. ${text} 라고 들었어요. 긴 답을 토막으로 나눠 읽는지 보려고 문장을 더 붙였어요. 이 문장이 끊기지 않고 이어서 들리면 정상이에요.`,
+    timedOut: false,
+    elapsedMs: 0,
+  }),
 };
 const homeCam = { isAway: () => false, receive: async () => false, setAway: async () => {} };
 startVoiceHttp(manager, homeCam, { host: process.env.VOICE_DEV_HOST ?? "127.0.0.1", port: 3861, httpsPort: 3862 });
