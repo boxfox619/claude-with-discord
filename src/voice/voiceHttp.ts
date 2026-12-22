@@ -11,12 +11,17 @@
  * POST /voice/board/hear?follow=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command"}
  * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
  * GET /voice/board/test.mp3  점검 소리 (아이패드 스피커로 틀어 마이크로 다시 듣게 한다)
- * POST /voice/board/cam?kind=alive|snap|clip  외출 모드 중 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
+ * POST /voice/board/away {"on": false}  화면의 「집에 왔어요」 (Bearer <명령 열쇠>. 끄기만 된다)
+ * POST /voice/board/cam?kind=frame|snap|clip  외출 모드 중 지금 화면과 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
+ * GET /voice/cam         집 카메라 보기 화면(빈 껍데기). 열쇠는 #k= 로 한 번 받아 기기에 저장한다
+ * GET /voice/cam/state, /voice/cam/live.jpg, /voice/cam/file/:name  상태, 지금 화면, 저장한 움직임 (Bearer <보기 열쇠>)
+ *   집 안 영상이라 https 이거나 Tailscale·이 Mac 안에서 온 요청에만 준다
  * POST /voice/away {"on": true|false}  외출 모드 켜고 끄기 (Bearer <VOICE_API_TOKEN>)
  * GET /voice/hearing       최근에 들은 말과 아이패드 듣기 상태 (Bearer <VOICE_API_TOKEN>)
  * POST /voice/hearing/test {"text", "volume"?}  아이패드가 스피커로 틀 점검 소리를 만든다 (Bearer <VOICE_API_TOKEN>)
  * POST /voice/hearing/test-audio?volume=  소리 파일(audio/*)을 그대로 점검 소리로 쓴다 (Bearer <VOICE_API_TOKEN>)
  * 야간 모드(nightMode.ts)면 답에 소리를 넣지 않는다. 현황판에는 {"reply", "quiet": true}, 단축어에는 소리 없는 mp3 를 준다
+ * GET /voice/shortcut/leave.shortcut|home.shortcut?k=  아이폰 외출·귀가 단축어 내려받기 (사파리로 열어야 해서 전용 열쇠를 주소에 넣는다)
  * GET /voice/ca.crt      아이패드에 넣을 홈캠 인증서 (공개 인증서라 열쇠 없이 준다)
  * 카메라는 https 에서만 켜지므로 data/certs 에 인증서가 있으면 같은 화면을 https 로도 연다.
  */
@@ -28,9 +33,10 @@ import { resolve } from "path";
 import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
-import { boardKey, boardTalkKey, readWorkBoard } from "./workBoard.js";
+import { boardKey, boardTalkKey, camViewKey, readWorkBoard, shortcutKey } from "./workBoard.js";
 import { WORK_BOARD_HTML } from "./workBoardPage.js";
-import type { CamEvent, HomeCam } from "./homeCam.js";
+import { HOME_CAM_HTML } from "./homeCamPage.js";
+import { parseAwayCommand, type CamEvent, type HomeCam } from "./homeCam.js";
 import { Hearing, isUsableWav } from "./hear.js";
 import { parseNightCommand, type NightMode } from "./nightMode.js";
 
@@ -38,7 +44,9 @@ const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
 const DEFAULT_HTTPS_PORT = 3859;
 const CERT_DIR = resolve(process.cwd(), "data", "certs");
-const CAM_EVENTS: readonly CamEvent[] = ["alive", "snap", "clip"];
+const SHORTCUT_DIR = resolve(process.cwd(), "data", "shortcuts"); // scripts/homecam-shortcuts.py 가 만든다
+const SHORTCUTS: Record<string, string> = { "leave.shortcut": "집 나갈 때", "home.shortcut": "집에 왔을 때" };
+const CAM_EVENTS: readonly CamEvent[] = ["frame", "snap", "clip"];
 const MAX_CAM_UPLOAD = "50mb"; // 사파리가 영상 비트레이트를 무시할 때가 있다. 큰 파일은 Mac 에만 남긴다
 const MAX_HEAR_UPLOAD = "2mb"; // 이어 붙인 명령은 길어야 50초(약 1.6MB)
 const TEST_SOUND_MS = 30_000; // 점검 소리는 만든 뒤 이 시간 안에 화면이 가져가야 튼다
@@ -82,6 +90,15 @@ function isValidToken(header: string | undefined, expected: string): boolean {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
+/** 암호화된 길로 온 요청인지: https, Tailscale(100.64.0.0/10), 이 Mac 안 */
+export function isPrivatePath(secure: boolean, address: string | undefined): boolean {
+  if (secure) return true;
+  const ip = (address ?? "").replace(/^::ffff:/, "");
+  if (ip === "127.0.0.1" || ip === "::1") return true;
+  const parts = ip.split(".").map(Number);
+  return parts.length === 4 && parts[0] === 100 && parts[1] >= 64 && parts[1] < 128;
+}
+
 interface VoiceHttpOptions {
   host?: string;
   port?: number;
@@ -91,7 +108,7 @@ interface VoiceHttpOptions {
 
 export function startVoiceHttp(
   manager: Pick<VoiceManager, "ask">,
-  homeCam: Pick<HomeCam, "isAway" | "receive" | "setAway">,
+  homeCam: Pick<HomeCam, "isAway" | "receive" | "setAway" | "quietMs" | "isWatched" | "view" | "status" | "clips" | "clipPath">,
   night: Pick<NightMode, "status" | "set">,
   options: VoiceHttpOptions,
 ): Server[] {
@@ -139,6 +156,23 @@ export function startVoiceHttp(
   // 여러 토막으로 나눈 답의 뒷부분 소리. 화면이 이어서 가져간다
   const replySounds = new Map<string, { at: number; sounds: Promise<Buffer | null>[] }>();
 
+  /** 음성 비서를 거치지 않고 바로 처리하는 말(외출·야간 모드)의 답. 아니면 null */
+  async function quickReply(text: string, fromBoard: boolean): Promise<string | null> {
+    const awayCommand = parseAwayCommand(text, fromBoard);
+    if (awayCommand !== null) {
+      const changed = homeCam.isAway() !== awayCommand;
+      await homeCam.setAway(awayCommand, "음성");
+      if (awayCommand) return changed ? "다녀오세요. 집은 카메라로 지켜볼게요." : "이미 외출 모드예요.";
+      return changed ? "어서 오세요. 카메라는 껐어요." : "어서 오세요.";
+    }
+    // 집이 비어 있을 때 아이패드 앞에서 나는 말로는 일을 시키지 못하게 한다
+    if (fromBoard && homeCam.isAway()) return "지금은 외출 모드예요. 돌아오셨으면 「나 왔어」라고 말해 주세요.";
+    const nightCommand = parseNightCommand(text);
+    if (nightCommand === null) return null;
+    night.set(nightCommand);
+    return nightCommand ? "야간 모드를 켰어요. 답은 화면에 글로만 보여 드릴게요." : "야간 모드를 껐어요.";
+  }
+
   async function answer(req: express.Request, res: express.Response): Promise<void> {
     const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
     if (!text || text.length > MAX_TEXT_CHARS) {
@@ -146,13 +180,8 @@ export function startVoiceHttp(
       return;
     }
     try {
-      // 야간 모드를 바꾸는 말은 음성 비서를 거치지 않고 바로 처리한다
-      const nightCommand = parseNightCommand(text);
-      if (nightCommand !== null) night.set(nightCommand);
-      const result =
-        nightCommand === null
-          ? await manager.ask(text)
-          : { reply: nightCommand ? "야간 모드를 켰어요. 답은 화면에 글로만 보여 드릴게요." : "야간 모드를 껐어요.", timedOut: false, elapsedMs: 0 };
+      const quick = await quickReply(text, req.path === "/voice/board/ask");
+      const result = quick === null ? await manager.ask(text) : { reply: quick, timedOut: false, elapsedMs: 0 };
       // 답을 만드는 사이에 밤이 됐거나 비서가 야간 모드를 바꿨을 수 있어 소리를 만들기 직전에 본다
       const nightNow = night.status();
       res.setHeader("X-Night", encodeURIComponent(JSON.stringify(nightNow)));
@@ -229,7 +258,20 @@ export function startVoiceHttp(
   });
   app.get("/voice/board/away", requireTalkKey, (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.json({ away: homeCam.isAway() });
+    res.json({ away: homeCam.isAway(), quietMs: homeCam.quietMs() });
+  });
+  app.post("/voice/board/away", requireTalkKey, express.json({ limit: "1kb" }), (req, res) => {
+    if (req.body?.on !== false) {
+      res.status(400).json({ error: "끄기만 할 수 있습니다" });
+      return;
+    }
+    homeCam
+      .setAway(false, "아이패드 화면")
+      .then(() => res.json({ away: homeCam.isAway() }))
+      .catch((err) => {
+        console.error("[homecam] away failed:", err);
+        res.status(500).json({ error: "처리하지 못했습니다" });
+      });
   });
   app.post(
     "/voice/board/cam",
@@ -238,19 +280,77 @@ export function startVoiceHttp(
     (req, res) => {
       const kind = CAM_EVENTS.find((event) => event === req.query.kind);
       const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (!kind || (kind !== "alive" && body.length === 0)) {
+      if (!kind || body.length === 0) {
         res.status(400).json({ error: "잘못된 요청입니다" });
         return;
       }
       homeCam
         .receive(kind, body, req.header("content-type") ?? "")
-        .then((accepted) => res.json({ ok: accepted, away: homeCam.isAway() }))
+        .then((accepted) => res.json({ ok: accepted, away: homeCam.isAway(), watched: homeCam.isWatched() }))
         .catch((err) => {
           console.error("[homecam] upload failed:", err);
           res.status(500).json({ error: "처리하지 못했습니다" });
         });
     },
   );
+
+  const downloadKey = shortcutKey(token);
+  app.get("/voice/shortcut/:file", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const file = String(req.params.file);
+    const path = resolve(SHORTCUT_DIR, file);
+    if (!isValidToken(String(req.query.k ?? ""), downloadKey)) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    if (!Object.hasOwn(SHORTCUTS, file) || !existsSync(path)) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(`${SHORTCUTS[file]}.shortcut`)}`);
+    res.type("application/octet-stream").send(readFileSync(path));
+  });
+
+  // 집 카메라 보기. 껍데기에는 데이터가 없다
+  const viewKey = camViewKey(token);
+  const requireViewKey: express.RequestHandler = (req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (!isPrivatePath(req.secure, req.socket.remoteAddress)) {
+      res.status(403).json({ error: "https 주소나 Tailscale 로 열어 주세요" });
+      return;
+    }
+    if (isValidToken(req.header("authorization"), viewKey)) return next();
+    res.status(401).json({ error: "unauthorized" });
+  };
+  app.get("/voice/cam", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    // 화면부터 막아야 보기 열쇠가 암호화 안 된 길로 나가지 않는다
+    if (!isPrivatePath(req.secure, req.socket.remoteAddress)) {
+      res.status(403).type("text").send("https 주소나 Tailscale로 열어 주세요");
+      return;
+    }
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.type("html").send(HOME_CAM_HTML);
+  });
+  app.get("/voice/cam/state", requireViewKey, (_req, res) => {
+    res.json({ ...homeCam.status(), now: Date.now(), clips: homeCam.clips() });
+  });
+  app.get("/voice/cam/live.jpg", requireViewKey, (_req, res) => {
+    const frame = homeCam.view();
+    if (!frame) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.type("image/jpeg").send(frame);
+  });
+  app.get("/voice/cam/file/:name", requireViewKey, (req, res) => {
+    const path = homeCam.clipPath(String(req.params.name));
+    if (!path) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.sendFile(path, { cacheControl: false });
+  });
 
   const hearing = new Hearing();
   let testSound: { id: number; parts: Buffer[]; volume: number; force: boolean } | null = null;

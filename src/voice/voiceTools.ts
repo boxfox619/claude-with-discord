@@ -126,6 +126,16 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
   );
 
   server.tool(
+    "away_mode",
+    "Turn away mode on or off, or check it. While it is on the iPad's camera watches the empty home. Use when the user says they are leaving now or have come back, not when they only talk about going out later.",
+    { action: z.enum(["on", "off", "status"]) },
+    async ({ action }) => {
+      if (action !== "status") await manager.homeCam.setAway(action === "on", "음성");
+      return textResult(manager.homeCam.status());
+    },
+  );
+
+  server.tool(
     "list_threads",
     "List Claude sessions in Discord that are active now (not only voice tasks): thread id, name, whether working.",
     {},

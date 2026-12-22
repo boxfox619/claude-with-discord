@@ -73,6 +73,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   #cam-box { display: none; position: fixed; right: 28px; bottom: 28px; width: 240px; }
   body.away #cam-box { display: block; }
   #cam { width: 100%; border-radius: 12px; background: #000; opacity: 0.85; transform: scaleX(-1); }
+  #home { display: block; width: 100%; margin-top: 10px; padding: 14px; border: 0; border-radius: 12px; background: #1f3b63; color: #cfe3ff; font: inherit; font-size: 17px; font-weight: 600; }
   #cam-note { color: var(--amber); font-size: 14px; font-weight: 600; padding-bottom: 8px; text-align: right; }
   #err { display: none; color: var(--amber); font-size: 14px; padding-top: 16px; }
 </style>
@@ -100,7 +101,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     <section id="s-done"><h2>끝남 · 최근 24시간 <span></span></h2><div></div></section>
   </div>
 </main>
-<div id="cam-box"><div id="cam-note"></div><video id="cam" playsinline muted autoplay></video></div>
+<div id="cam-box"><div id="cam-note"></div><video id="cam" playsinline muted autoplay></video><button id="home" type="button">집에 왔어요</button></div>
 <script>
 (function () {
   var q = new URLSearchParams(location.search);
@@ -250,7 +251,6 @@ export const WORK_BOARD_HTML = `<!doctype html>
   }
   function idle() {
     if (busy) return;
-    if (away) return setPill("off", "🏠 외출 중엔 듣지 않아요");
     if (!talkKey()) return setPill("off", "🎙 눌러서 열쇠 넣기");
     if (micError) return setPill("off", micError);
     if (!live() || !ctx) return setPill("off", "🎙 마이크 켜는 중");
@@ -258,7 +258,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     if (ctx.state !== "running") return setPill("off", "🎙 화면을 한 번 눌러 주세요");
     if (pending) return setPill("hear", "듣는 중…");
     if (Date.now() < followUntil) return setPill("hear", "말씀하세요");
-    setPill("listen", "🎙 「클로드」 하고 부르세요");
+    setPill("listen", away ? "🏠 「클로드, 나 왔어」만 들어요" : "🎙 「클로드」 하고 부르세요");
   }
 
   function resetSeg() { speaking = false; seg = []; segMs = 0; voicedMs = 0; silenceMs = 0; segLevel = 0; voicedRun = 0; tops = [0, 0, 0]; }
@@ -276,7 +276,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     Promise.race([ctx.state === "running" ? Promise.resolve() : ctx.resume(), waited]).then(idle, idle);
   }
   function start() {
-    if (starting || away || !talkKey() || document.visibilityState !== "visible") return idle();
+    if (starting || !talkKey() || document.visibilityState !== "visible") return idle();
     if (live()) return wakeSound();
     if (!navigator.mediaDevices || !AC) { micError = "🎙 마이크는 「작업 현황 S」에서만 켜져요"; return idle(); }
     stop();
@@ -287,7 +287,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true, channelCount: 1 }, video: false })
       .then(function (s) {
         starting = false; micError = "";
-        if (away || document.visibilityState !== "visible") { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+        if (document.visibilityState !== "visible") { s.getTracks().forEach(function (t) { t.stop(); }); return; }
         stream = s;
         s.getAudioTracks().forEach(function (t) {
           t.onended = function () { if (stream === s) { stop(); idle(); setTimeout(start, 1000); } };
@@ -321,7 +321,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     deadMs = level < 0.000001 ? deadMs + ms : 0;
     if (level > peak) peak = level;
     if (source && level > playPeak) playPeak = level;
-    if (busy || away || now < gateUntil) { if (speaking) resetSeg(); return; }
+    if (busy || now < gateUntil) { if (speaking) resetSeg(); return; }
     var pcm = shrink(x, ctx.sampleRate);
     pcm.no = ++chunkNo;
     // 환풍기처럼 한결같은 소음이 깔리면 그 크기를 바로 기준으로 삼는다. 안 그러면 소음 전체를 말로 알고 끝을 못 찾는다
@@ -420,8 +420,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
       .then(function (d) {
         setNight(d.night);
         sending = false; sent++; hearError = ""; lastHeard = (d.heard || "").slice(0, 200);
-        // 받아 적는 사이에 외출하거나 화면이 내려갔으면 답하지 않는다
-        if (away || document.visibilityState !== "visible" || sentGen !== gen) return idle();
+        // 받아 적는 사이에 화면이 내려갔으면 답하지 않는다
+        if (document.visibilityState !== "visible" || sentGen !== gen) return idle();
         if (before || d.command || (d.wake && item.cut)) {
           var command = d.command || (before ? before.command : "");
           // 이어진 소리에 새 말이 없었으면(기침·잡음) 원래 말이 끝난 때부터 센다. 그런 소리가 길게 이어지거나 되풀이되면 더 기다리지 않는다
@@ -596,6 +596,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
         if (busy !== id) return;
         t.reply = Date.now();
         show(command, replyText);
+        window.dispatchEvent(new CustomEvent("awaycheck")); // 방금 한 말이 외출·귀가였으면 카메라가 바로 따라온다
         setPill("busy", "답하는 중…");
         if (!audio) return speak(replyText);
         return play(audio).catch(function () {
@@ -654,7 +655,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
   }
   setInterval(function () {
     report();
-    if (away || busy || !talkKey() || document.visibilityState !== "visible") return;
+    if (busy || !talkKey() || document.visibilityState !== "visible") return;
     if (!live()) return start();
     if (ctx && ctx.state !== "running") return wakeSound();
     if (Date.now() - lastFrameAt > STALL_MS) { stop(); return start(); }
@@ -683,14 +684,13 @@ export const WORK_BOARD_HTML = `<!doctype html>
     else stop();
   });
   window.addEventListener("away", function (e) {
-    away = !!e.detail;
-    if (away) stop();
-    start();
+    away = !!e.detail; // 외출 중에도 「나 왔어」는 들어야 해서 마이크는 켜 둔다 (다른 일은 Mac 이 받지 않는다)
+    idle();
   });
   start();
 })();
 
-// 외출 모드: 서버가 외출이라고 하면 카메라를 켜고, 움직임이 보일 때만 사진과 짧은 영상을 보낸다 (소리는 받지 않는다)
+// 외출 모드: 서버가 외출이라고 하면 카메라를 켜고, 지금 화면을 몇 초마다, 움직임이 보이면 짧은 영상을 보낸다 (소리는 담지 않는다)
 (function () {
   var video = document.getElementById("cam");
   var note = document.getElementById("cam-note");
@@ -705,10 +705,15 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var COOLDOWN_MS = 15000;      // 영상 하나 끝나고 다음 영상까지 쉬는 시간
   var RETRY_MS = 30000;
   var AWAY_POLL_MS = 10000;
-  var ALIVE_MS = 60000;         // 카메라가 살아 있다고 서버에 알리는 간격 (끊기면 서버가 알린다)
-  var away = false, stream = null, starting = false, retryTimer = 0, loop = 0, aliveLoop = 0, prev = null, hits = 0;
+  var FRAME_MS = 2000;          // 지금 화면을 보내는 간격 (끊기면 서버가 알린다)
+  var WATCHED_MS = 400;         // 누가 보고 있을 때의 간격
+  var FRAME_W = 640;
+  var FRAME_TIMEOUT_MS = 10000;
+  var STUCK_MS = 30000;         // 화면을 이만큼 못 보내면 카메라를 다시 켠다
+  var away = false, stream = null, starting = false, retryTimer = 0, loop = 0, frameTimer = 0, quietUntil = 0, sentAt = 0, lock = null, locking = false, prev = null, hits = 0;
   var rec = null, chunks = [], lastMotion = 0, clipStart = 0, lastEnd = 0;
   var small = document.createElement("canvas");
+  var big = document.createElement("canvas"); // 매번 새로 만들면 사파리 캔버스 메모리가 찬다
   small.width = W; small.height = H;
   var smallCtx = small.getContext("2d", { willReadFrequently: true });
 
@@ -724,7 +729,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     }).catch(function () { setNote("🏠 외출 모드 · Mac 에 연결되지 않아요"); });
   }
   function live() {
-    return stream && stream.getVideoTracks().some(function (t) { return t.readyState === "live"; });
+    return stream && stream.getVideoTracks().some(function (t) { return t.readyState === "live" && !t.muted; }); // 다른 앱이 카메라를 가져가면 muted 로 멈춘 화면만 남는다
   }
   function start() {
     if (starting || !away) return;
@@ -741,9 +746,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
         s.getVideoTracks().forEach(function (t) { t.onended = function () { if (stream === s) { stop(); start(); } }; });
         prev = null; hits = 0;
         loop = setInterval(check, CHECK_MS);
-        aliveLoop = setInterval(function () { if (live()) send("alive", null); }, ALIVE_MS);
         setNote("🏠 외출 모드 · 지켜보는 중");
-        send("alive", null);
+        sentAt = Date.now();
+        frameTimer = setTimeout(sendFrame, 300);
       })
       .catch(function (e) {
         starting = false;
@@ -753,10 +758,59 @@ export const WORK_BOARD_HTML = `<!doctype html>
       });
   }
   function stop() {
-    clearInterval(loop); clearInterval(aliveLoop); clearTimeout(retryTimer);
+    clearInterval(loop); clearTimeout(frameTimer); clearTimeout(retryTimer);
     if (rec && rec.state !== "inactive") rec.stop();
     if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
     stream = null; video.srcObject = null;
+  }
+  function nextFrame(ms) {
+    clearTimeout(frameTimer);
+    if (stream) frameTimer = setTimeout(sendFrame, ms);
+  }
+  function sendFrame() {
+    if (!live() || video.readyState < 2) return nextFrame(FRAME_MS);
+    try { capture(); } catch (e) { nextFrame(FRAME_MS); }
+  }
+  function capture() {
+    var c = big, from = stream;
+    c.width = FRAME_W; c.height = Math.round(FRAME_W * video.videoHeight / video.videoWidth);
+    c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+    c.toBlob(function (b) {
+      if (!b) return nextFrame(FRAME_MS);
+      var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, FRAME_TIMEOUT_MS);
+      fetch("/voice/board/cam?kind=frame", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + (localStorage.getItem(TALK_KEY) || ""), "Content-Type": "image/jpeg" },
+        body: b,
+        signal: ctl.signal
+      })
+        .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); })
+        .then(function (d) {
+          clearTimeout(limit);
+          if (from !== stream) return;
+          sentAt = Date.now();
+          if (!rec) setNote("🏠 외출 모드 · 지켜보는 중");
+          if (!d.away) return setAway(false);
+          nextFrame(d.watched ? WATCHED_MS : FRAME_MS);
+        })
+        .catch(function () {
+          clearTimeout(limit);
+          if (from !== stream) return;
+          setNote("🏠 외출 모드 · Mac 에 보내지 못하고 있어요");
+          nextFrame(FRAME_MS);
+        });
+    }, "image/jpeg", 0.6);
+  }
+  // 외출 중에는 화면이 저절로 꺼지지 않게 한다. 화면이 꺼지면 카메라도 멈춘다
+  function keepAwake() {
+    if (lock || locking || !navigator.wakeLock || document.visibilityState !== "visible") return;
+    locking = true;
+    navigator.wakeLock.request("screen").then(function (l) {
+      locking = false;
+      if (!away) return l.release();
+      lock = l;
+      l.addEventListener("release", function () { if (lock === l) lock = null; });
+    }).catch(function () { locking = false; });
   }
   function moved() {
     smallCtx.drawImage(video, 0, 0, W, H);
@@ -775,7 +829,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
     hits = moved() ? hits + 1 : 0;
     if (hits >= MOTION_HITS) {
       lastMotion = now;
-      if (!rec && now - lastEnd > COOLDOWN_MS) begin();
+      if (!rec && now > quietUntil && now - lastEnd > COOLDOWN_MS) begin();
     }
     if (rec && rec.state === "recording" && (now - lastMotion > CALM_MS || now - clipStart > MAX_CLIP_MS)) rec.stop();
   }
@@ -800,7 +854,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
       if (blob.size) send("clip", blob);
       setNote(away ? "🏠 외출 모드 · 지켜보는 중" : "");
     };
-    rec.start(1000);
+    try { rec.start(1000); } catch (e) { rec = null; return; }
     setNote("🏠 외출 모드 · 움직임 녹화 중");
   }
   function setAway(next) {
@@ -808,18 +862,34 @@ export const WORK_BOARD_HTML = `<!doctype html>
     away = next;
     document.body.classList.toggle("away", away);
     window.dispatchEvent(new CustomEvent("away", { detail: away }));
-    if (away) start(); else { stop(); setNote(""); }
+    if (away) start(); else { stop(); setNote(""); if (lock) lock.release().catch(function () {}); }
   }
   // 외출 여부는 집이 비었다는 뜻이라 현황판 열쇠가 아닌 명령 열쇠로만 묻는다
   function poll() {
     if (!localStorage.getItem(TALK_KEY)) return;
     fetch("/voice/board/away", { headers: { Authorization: "Bearer " + localStorage.getItem(TALK_KEY) }, cache: "no-store" })
       .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (d) { if (d) setAway(!!d.away); if (away) start(); })
+      .then(function (d) { 
+        if (!d) return;
+        if (d.away) quietUntil = Date.now() + (d.quietMs || 0); // 나가는 본인을 움직임으로 치지 않는다
+        setAway(!!d.away);
+        if (!away) return;
+        if (stream && Date.now() - sentAt > STUCK_MS) stop();
+        start(); keepAwake();
+      })
       .catch(function () {});
   }
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible") poll();
+  });
+  window.addEventListener("awaycheck", poll);
+  document.getElementById("home").addEventListener("click", function () {
+    fetch("/voice/board/away", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + (localStorage.getItem(TALK_KEY) || ""), "Content-Type": "application/json" },
+      body: JSON.stringify({ on: false })
+    }).then(function (r) { if (r.ok) setAway(false); else setNote("🏠 끄지 못했어요 (" + r.status + ")"); })
+      .catch(function () { setNote("🏠 Mac 에 연결되지 않아요"); });
   });
   poll();
   setInterval(poll, AWAY_POLL_MS);
