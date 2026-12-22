@@ -75,10 +75,10 @@ export async function runBoard({ mic, echoGain = 0, reply, storage = new Map() }
   const fakeFetch = (url: string, init: { body: ArrayBuffer | string; signal?: AbortSignal }) => {
     if (url.startsWith("/voice/board/hear")) {
       return new Promise((ok) => {
-        inFlight = hearing.hear(Buffer.from(init.body as ArrayBuffer), url.includes("follow=1")).then((h) => {
+        inFlight = hearing.hear(Buffer.from(init.body as ArrayBuffer), url.includes("follow=1") ? "yes" : url.includes("follow=2") ? "joined" : "no").then((h) => {
           if (h) heard.push(`${h.seconds}s ${h.text}`);
           const body = {
-            heard: h?.text, wake: h?.wake, command: h?.command,
+            heard: h?.text, wake: h?.wake, command: h?.command, mine: h?.mine === true,
             end: h ? isEndCommand(h.command || (h.follow ? h.text : "")) : false, view: h ? parseViewCommand(h.command) : null,
           };
           later(() => ok(answer(body)), HEAR_MS);

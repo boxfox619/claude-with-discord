@@ -37,6 +37,7 @@ const manager = {
     turn++;
   },
   warmUp: () => console.log("[dev] warm-up"),
+  markDelivered: () => {},
 };
 // 디스코드 없이 돈다. 외출 상태와 움직임 영상은 이 폴더의 data/ 에 따로 남는다
 const homeCam = new HomeCam({ channels: { fetch: async () => null } } as never, "0");
