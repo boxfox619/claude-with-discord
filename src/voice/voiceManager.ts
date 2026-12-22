@@ -11,6 +11,7 @@ import { VoiceTaskStore, type VoiceTask } from "./taskStore.js";
 import { getMessageStore } from "../db/messageStore.js";
 import { createVoiceMcpServer } from "./voiceTools.js";
 import { VOICE_SYSTEM_PROMPT } from "./voicePrompt.js";
+import { chooseWorkerModel } from "./workerModel.js";
 
 const DEFAULTS = {
   model: "claude-sonnet-5-5",
@@ -32,6 +33,7 @@ const TIMEOUT_REPLY = "생각이 길어지고 있어요. 끝나면 디스코드 
 const RESTART_NOTE = "봇이 다시 시작돼 멈췄습니다. 이어서 하려면 후속 지시를 보내세요.";
 /** 재시작 뒤 이어가는 작업이 결과 없이 끝났는지 확인하는 간격 */
 const RESUME_WATCH_MS = 30_000;
+const MODEL_LIST_WAIT_MS = 3_000;
 
 export interface VoiceReply {
   reply: string;
@@ -205,13 +207,44 @@ export class VoiceManager {
 
   // ───────────── 맡긴 작업 ─────────────
 
-  async dispatchTask(title: string, instructions: string): Promise<string> {
-    const task = this.store.add(title, instructions);
+  async dispatchTask(title: string, instructions: string, model?: string): Promise<{ ok: boolean; text: string }> {
+    const choice = await chooseWorkerModel(model, () => this.knownModelIds());
+    if (!choice.ok) return { ok: false, text: choice.error };
+    const task = this.store.add(title, instructions, choice.model);
     await this.pump();
     const current = this.store.get(task.id)!;
-    return current.status === "queued"
-      ? `작업 #${task.id} 을 대기열에 넣었습니다 (동시에 ${this.config.max_running_tasks}개까지 돌림).`
-      : `작업 #${task.id} 을 시작했습니다 (스레드 ${current.threadId}).`;
+    const modelNote = `모델 ${this.modelLabel(current)}`;
+    const text = current.status === "queued"
+      ? `작업 #${task.id} 을 대기열에 넣었습니다 (동시에 ${this.config.max_running_tasks}개까지 돌림, ${modelNote}).`
+      : `작업 #${task.id} 을 시작했습니다 (스레드 ${current.threadId}, ${modelNote}).`;
+    return { ok: true, text };
+  }
+
+  /** 작업에 고른 모델, 없으면 설정의 worker_model */
+  private workerModel(task: VoiceTask): string | undefined {
+    return task.model ?? this.config.worker_model;
+  }
+
+  modelLabel(task: VoiceTask): string {
+    return this.workerModel(task) ?? "기본값";
+  }
+
+  /** 지금 음성 세션의 CLI 가 아는 전체 모델 ID. 읽지 못하면 null */
+  private async knownModelIds(): Promise<string[] | null> {
+    const voiceThreadId = this.store.voiceThreadId;
+    const query = voiceThreadId ? this.sessions.getSession(voiceThreadId)?.query : undefined;
+    if (!query) return null;
+    try {
+      const models = await Promise.race([query.supportedModels(), sleep(MODEL_LIST_WAIT_MS).then(() => null)]);
+      if (!models) return null;
+      // resolvedModel(별칭이 가리키는 전체 ID)은 SDK 타입에 아직 없다
+      const ids = models.flatMap((m) => [m.value, (m as { resolvedModel?: string }).resolvedModel ?? ""]);
+      const fullIds = [...new Set(ids.filter((id) => id.startsWith("claude-")))];
+      return fullIds.length > 0 ? fullIds : null;
+    } catch (err) {
+      console.error("[voice] Failed to list models:", err);
+      return null;
+    }
   }
 
   listTasks(includeFinished: boolean): VoiceTask[] {
@@ -236,7 +269,19 @@ export class VoiceManager {
       return `지금 ${this.config.max_running_tasks}개가 돌고 있어 작업 #${id} 은 하나가 끝난 뒤 다시 보내야 합니다.`;
     }
     this.store.update(id, { status: "running", announced: false, finishedAt: undefined });
+    // 알림 글 전송이 실패해도 모델은 이미 걸려 있으므로 후속 지시는 그대로 보낸다
+    await this.restoreWorkerModel(task).catch((err) => console.error(`[voice] Task #${id} model restore:`, err));
     return this.sendToThread(task.threadId, message);
+  }
+
+  /** 멈췄거나 시작 전에 끊긴 작업은 후속 지시 때 새 세션이 뜨므로 고른 모델을 다시 건다 */
+  private async restoreWorkerModel(task: VoiceTask): Promise<void> {
+    const model = this.workerModel(task);
+    if (!model || !task.threadId || this.sessions.getSession(task.threadId) || this.hasStoredSession(task.threadId)) return;
+    const thread = await this.fetchThread(task.threadId);
+    if (!thread) return;
+    if (thread.archived) await thread.setArchived(false).catch(() => {});
+    await this.sessions.setModel(task.threadId, model, model, thread);
   }
 
   async stopTask(id: number): Promise<string> {
@@ -280,10 +325,9 @@ export class VoiceManager {
     this.store.update(task.id, { threadId: thread.id });
     // 스레드를 만드는 사이 멈추라는 지시가 왔으면 워커를 띄우지 않는다
     if (this.store.get(task.id)?.status !== "running") return;
-    await thread.send(`🎙️ 음성 비서가 맡긴 작업 #${task.id}\n>>> ${task.instructions.slice(0, 1800)}`).catch(() => {});
-    if (this.config.worker_model) {
-      await this.sessions.setModel(thread.id, this.config.worker_model, this.config.worker_model, thread);
-    }
+    await thread.send(`🎙️ 음성 비서가 맡긴 작업 #${task.id} · 모델 ${this.modelLabel(task)}\n>>> ${task.instructions.slice(0, 1800)}`).catch(() => {});
+    const model = this.workerModel(task);
+    if (model) await this.sessions.setModel(thread.id, model, model, thread);
     const prompt = `${task.instructions}\n\n[보고 방식]\n음성 비서가 맡긴 작업이다. 끝나면 마지막 메시지에 결과를 3~5줄로 요약하라. 사용자 결정이나 승인이 필요하면 마지막 줄에 무엇을 결정해야 하는지 분명히 적고 멈춰라.`;
     this.sessions
       .sendMessage(thread.id, channel.id, this.projectPath, prompt, thread)
@@ -318,6 +362,14 @@ export class VoiceManager {
     }
     if (resuming.length > 0) this.watchResumedTasks(resuming);
     this.pump().catch((err) => console.error("[voice] pump failed:", err));
+  }
+
+  private hasStoredSession(threadId: string): boolean {
+    try {
+      return Boolean(getMessageStore().getThreadSession(threadId));
+    } catch {
+      return false;
+    }
   }
 
   private isMarkedProcessing(threadId: string): boolean {

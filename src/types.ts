@@ -75,7 +75,7 @@ export interface VoiceConfig {
   enabled: boolean;
   dispatch_channel_id: string;     // 음성 비서 스레드와 맡긴 작업 스레드를 만들 채널
   model?: string;                  // 음성 대화 모델 (기본 claude-sonnet-5-5)
-  worker_model?: string;           // 맡긴 작업 모델 (없으면 기본 모델)
+  worker_model?: string;           // 맡긴 작업의 기본 모델. 맡길 때 고른 모델이 우선 (없으면 기본 모델)
   auto_compact_window?: number;    // 음성 대화 자동 압축 기준 (기본 200000)
   idle_compact_after_ms?: number;  // 마지막 대화 뒤 이만큼 조용하면 미리 압축 (기본 300000)
   idle_compact_min_tokens?: number; // 미리 압축할 최소 크기 (기본 90000)
