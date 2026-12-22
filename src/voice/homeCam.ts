@@ -18,6 +18,7 @@ const MENTION_EVERY_MS = 2 * 60 * 1000; // 알림이 쏟아지지 않게 부르�
 const SILENT_LIMIT_MS = 60 * 1000; // 카메라 화면이 이만큼 안 오면 알린다
 const WATCH_EVERY_MS = 15 * 1000;
 const LEAVING_MS = 60 * 1000; // 켠 직후에는 나가는 본인이 찍히므로 움직임을 보지 않는다
+const LAST_CLIP_MS = 60 * 1000; // 끄는 순간 찍고 있던 영상은 이 안에 오면 받는다
 const WATCHED_FOR_MS = 10 * 1000; // 누가 보고 있으면 아이패드가 화면을 더 자주 보낸다
 const LIST_CLIPS = 40;
 const CLIP_NAME = /^\d{8}-\d{6}-\d{1,3}-(snap|clip)\.(jpg|mp4|webm)$/;
@@ -27,16 +28,19 @@ const OFF_COMMAND = /^!?\s*(귀가|외출\s*(모드)?\s*(꺼|꺼줘|끄기|끝|o
 
 // 말은 문장 전체가 맞을 때만 받는다 (「나갈 때 뭐 챙겨야 해」 같은 말은 음성 비서에게 넘긴다)
 const LEAVE_WORDS = /^(?:(?:나|저)\s*)?(?:이제\s*|지금\s*)?(?:나갈게|나갈께|나간다|나가요|나갔다\s*올게|나갔다\s*올께|나갔다\s*온다|다녀올게|다녀올께|다녀오겠습니다|외출할게|외출할께|외출한다|외출해)(?:요)?$/;
-const HOME_WORDS = /^(?:(?:나|저)\s*)?(?:이제\s*|지금\s*|방금\s*)?(?:다녀왔어|다녀왔습니다|갔다\s*왔어|귀가했어|(?:(?<=^(?:나|저).*)|집에\s*)(?:왔어|왔다|왔습니다|돌아왔어|돌아왔다|도착했어|들어왔어))(?:요)?$/;
+// 「집에 왔어」는 가족이 왔는지 묻는 말일 수 있어 「나」가 붙을 때만 귀가로 본다
+const HOME_WORDS = /^(?:(?:(?:나|저)\s+)?(?:이제\s*|지금\s*|방금\s*)?(?:다녀왔어|다녀왔습니다|귀가했어)|(?:나|저)\s+(?:이제\s*|지금\s*|방금\s*)?(?:집에\s*)?(?:왔어|왔다|왔습니다|갔다\s*왔어|돌아왔어|돌아왔다|도착했어|들어왔어))(?:요)?$/;
+const HOME_GLUED = /^(?:나|저)(?:집에)?왔어(?:요)?$/; // 받아 적기가 붙여 쓴 「나 왔어」. 「(뭐가) 나왔어」와 같아 아이패드에서만 받는다
 const MODE_WORDS = /^외출\s*모드\s*(?:를|을|로|는)?\s*(?:좀\s*)?(?:(켜|켜\s*줘|켜\s*줄래|시작|시작해|시작해\s*줘)|(?:꺼|꺼\s*줘|꺼\s*줄래|끄기|끝|종료|종료해|종료해\s*줘|해제|해제해|해제해\s*줘))(?:요)?$/;
 
 /** 나간다는 말이면 true, 돌아왔다는 말이면 false, 아니면 null */
-export function parseAwayCommand(text: string): boolean | null {
-  const plain = text.replace(/[.,!?~]/g, " ").replace(/\s+/g, " ").trim();
+export function parseAwayCommand(text: string, atHome = false): boolean | null {
+  if (text.includes("?")) return null; // 묻는 말로는 켜고 끄지 않는다
+  const plain = text.replace(/[.,!~]/g, " ").replace(/\s+/g, " ").trim();
   const mode = MODE_WORDS.exec(plain);
   if (mode) return mode[1] !== undefined;
   if (LEAVE_WORDS.test(plain)) return true;
-  if (HOME_WORDS.test(plain)) return false;
+  if (HOME_WORDS.test(plain) || (atHome && HOME_GLUED.test(plain))) return false;
   return null;
 }
 
@@ -81,6 +85,7 @@ export class HomeCam {
   private readonly bootAt = Date.now();
   private frame: { body: Buffer; at: number } | null = null; // 지금 화면 한 장. 파일로 남기지 않는다
   private viewedAt = 0;
+  private offAt = 0;
   private lastSeenAt = 0; // 아이패드 카메라 화면이 마지막으로 온 때
   private announced = false; // 이번 외출에 「지켜보기 시작」을 올렸는지
   private silentWarned = false;
@@ -102,40 +107,43 @@ export class HomeCam {
       this.handleCommand(message).catch((err) => console.error("[homecam] command failed:", err));
     });
     setInterval(() => {
-      this.watchSilence().catch((err) => console.error("[homecam] watch failed:", err));
+      this.watchSilence();
     }, WATCH_EVERY_MS).unref();
   }
 
   async setAway(on: boolean, source: string): Promise<void> {
     if (this.state.away === on) {
       // 말과 아이폰 자동화가 둘 다 신호를 주는 것이 보통이라, 글로 시킨 때만 답한다
-      if (source === "디스코드") await this.post(on ? "🏠 이미 외출 모드예요." : "🏠 외출 모드가 이미 꺼져 있어요.");
+      if (source === "디스코드") this.post(on ? "🏠 이미 외출 모드예요." : "🏠 외출 모드가 이미 꺼져 있어요.");
       return;
     }
     this.state = on ? { away: true, since: new Date().toISOString() } : { away: false };
     mkdirSync(dirname(STATE_PATH), { recursive: true });
     writeFileSync(STATE_PATH, JSON.stringify(this.state, null, 2));
     this.frame = null;
+    if (!on) this.offAt = Date.now();
     this.announced = false;
     this.silentWarned = false;
     const text = on
       ? `🏠 외출 모드 켰어요 (${source}). 움직임이 보이면 글로 알려 드려요. 영상은 Mac 에만 저장해요.`
       : `🏠 외출 모드 껐어요 (${source}).`;
-    await this.post(text);
+    // 집에서 끈 것은 본인이 아닐 수도 있어 부른다
+    this.post(text, !on && (source === "음성" || source === "아이패드 화면"));
   }
 
   /** 아이패드 화면이 보낸 사진·영상. 외출 모드가 아닐 때 온 것은 버린다 */
   async receive(kind: CamEvent, body: Buffer, mime: string): Promise<boolean> {
-    if (!this.state.away) return false;
+    const lastClip = kind === "clip" && Date.now() - this.offAt < LAST_CLIP_MS;
+    if (!this.state.away && !lastClip) return false;
     if (kind === "frame") {
       this.frame = { body, at: Date.now() };
-      await this.markAlive();
+      this.markAlive();
       return true;
     }
     const now = new Date();
     const name = `${fileStamp(now)}-${now.getMilliseconds()}-${kind}.${extensionFor(mime, kind)}`;
     this.saveClip(name, body);
-    if (kind === "snap" && this.allowPost()) await this.post(`🚨 집에서 움직임이 보여요 (${formatTime(now)})`, true);
+    if (kind === "snap" && this.allowPost()) this.post(`🚨 집에서 움직임이 보여요 (${formatTime(now)})`, true);
     return true;
   }
 
@@ -194,25 +202,25 @@ export class HomeCam {
     return isAllowedUser(getConfig(), message.author.id) ? "디스코드" : null;
   }
 
-  private async markAlive(): Promise<void> {
+  private markAlive(): void {
     this.lastSeenAt = Date.now();
     if (this.silentWarned) {
       this.silentWarned = false;
-      await this.post("📷 아이패드 카메라가 다시 지켜보고 있어요.");
+      this.post("📷 아이패드 카메라가 다시 지켜보고 있어요.");
       return;
     }
     if (this.announced) return;
     this.announced = true;
-    await this.post("📷 아이패드 카메라가 지켜보기 시작했어요.");
+    this.post("📷 아이패드 카메라가 지켜보기 시작했어요.");
   }
 
   /** 외출 중에 카메라 생존 신호가 끊기면 한 번 알린다 (켠 직후 안 켜지는 경우 포함) */
-  private async watchSilence(): Promise<void> {
+  private watchSilence(): void {
     if (!this.state.away || this.silentWarned) return;
     const since = Math.max(this.lastSeenAt, this.bootAt, Date.parse(this.state.since ?? "") || 0);
     if (Date.now() - since < SILENT_LIMIT_MS) return;
     this.silentWarned = true;
-    await this.post("⚠️ 아이패드 카메라 화면이 1분째 안 와요. 아이패드에 「작업 현황 S」가 떠 있어야 카메라가 켜져요.", true);
+    this.post("⚠️ 아이패드 카메라 화면이 1분째 안 와요. 아이패드에 「작업 현황 S」가 떠 있어야 카메라가 켜져요.", true);
   }
 
   private allowPost(): boolean {
@@ -238,12 +246,8 @@ export class HomeCam {
   }
 
   /** 글만 올린다 (사진·영상은 밖으로 내보내지 않는다). 디스코드가 안 돼도 켜고 끄기와 저장은 그대로 된다 */
-  private async post(content: string, mention = false): Promise<void> {
-    try {
-      await this.send(content, mention);
-    } catch (err) {
-      console.error("[homecam] post failed:", err instanceof Error ? err.message : err);
-    }
+  private post(content: string, mention = false): void {
+    this.send(content, mention).catch((err) => console.error("[homecam] post failed:", err instanceof Error ? err.message : err));
   }
 
   private async send(content: string, mention: boolean): Promise<void> {

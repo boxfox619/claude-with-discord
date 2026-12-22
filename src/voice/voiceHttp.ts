@@ -21,6 +21,7 @@
  * POST /voice/hearing/test {"text", "volume"?}  아이패드가 스피커로 틀 점검 소리를 만든다 (Bearer <VOICE_API_TOKEN>)
  * POST /voice/hearing/test-audio?volume=  소리 파일(audio/*)을 그대로 점검 소리로 쓴다 (Bearer <VOICE_API_TOKEN>)
  * 야간 모드(nightMode.ts)면 답에 소리를 넣지 않는다. 현황판에는 {"reply", "quiet": true}, 단축어에는 소리 없는 mp3 를 준다
+ * GET /voice/shortcut/leave.shortcut|home.shortcut?k=  아이폰 외출·귀가 단축어 내려받기 (사파리로 열어야 해서 전용 열쇠를 주소에 넣는다)
  * GET /voice/ca.crt      아이패드에 넣을 홈캠 인증서 (공개 인증서라 열쇠 없이 준다)
  * 카메라는 https 에서만 켜지므로 data/certs 에 인증서가 있으면 같은 화면을 https 로도 연다.
  */
@@ -32,7 +33,7 @@ import { resolve } from "path";
 import { createHash, randomUUID, timingSafeEqual } from "crypto";
 import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
-import { boardKey, boardTalkKey, camViewKey, readWorkBoard } from "./workBoard.js";
+import { boardKey, boardTalkKey, camViewKey, readWorkBoard, shortcutKey } from "./workBoard.js";
 import { WORK_BOARD_HTML } from "./workBoardPage.js";
 import { HOME_CAM_HTML } from "./homeCamPage.js";
 import { parseAwayCommand, type CamEvent, type HomeCam } from "./homeCam.js";
@@ -43,6 +44,8 @@ const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
 const DEFAULT_HTTPS_PORT = 3859;
 const CERT_DIR = resolve(process.cwd(), "data", "certs");
+const SHORTCUT_DIR = resolve(process.cwd(), "data", "shortcuts"); // scripts/homecam-shortcuts.py 가 만든다
+const SHORTCUTS: Record<string, string> = { "leave.shortcut": "집 나갈 때", "home.shortcut": "집에 왔을 때" };
 const CAM_EVENTS: readonly CamEvent[] = ["frame", "snap", "clip"];
 const MAX_CAM_UPLOAD = "50mb"; // 사파리가 영상 비트레이트를 무시할 때가 있다. 큰 파일은 Mac 에만 남긴다
 const MAX_HEAR_UPLOAD = "2mb"; // 이어 붙인 명령은 길어야 50초(약 1.6MB)
@@ -155,7 +158,7 @@ export function startVoiceHttp(
 
   /** 음성 비서를 거치지 않고 바로 처리하는 말(외출·야간 모드)의 답. 아니면 null */
   async function quickReply(text: string, fromBoard: boolean): Promise<string | null> {
-    const awayCommand = parseAwayCommand(text);
+    const awayCommand = parseAwayCommand(text, fromBoard);
     if (awayCommand !== null) {
       const changed = homeCam.isAway() !== awayCommand;
       await homeCam.setAway(awayCommand, "음성");
@@ -291,6 +294,23 @@ export function startVoiceHttp(
     },
   );
 
+  const downloadKey = shortcutKey(token);
+  app.get("/voice/shortcut/:file", (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const file = String(req.params.file);
+    const path = resolve(SHORTCUT_DIR, file);
+    if (!isValidToken(String(req.query.k ?? ""), downloadKey)) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    if (!Object.hasOwn(SHORTCUTS, file) || !existsSync(path)) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(`${SHORTCUTS[file]}.shortcut`)}`);
+    res.type("application/octet-stream").send(readFileSync(path));
+  });
+
   // 집 카메라 보기. 껍데기에는 데이터가 없다
   const viewKey = camViewKey(token);
   const requireViewKey: express.RequestHandler = (req, res, next) => {
@@ -302,8 +322,13 @@ export function startVoiceHttp(
     if (isValidToken(req.header("authorization"), viewKey)) return next();
     res.status(401).json({ error: "unauthorized" });
   };
-  app.get("/voice/cam", (_req, res) => {
+  app.get("/voice/cam", (req, res) => {
     res.setHeader("Cache-Control", "no-store");
+    // 화면부터 막아야 보기 열쇠가 암호화 안 된 길로 나가지 않는다
+    if (!isPrivatePath(req.secure, req.socket.remoteAddress)) {
+      res.status(403).type("text").send("https 주소나 Tailscale로 열어 주세요");
+      return;
+    }
     res.setHeader("Referrer-Policy", "no-referrer");
     res.type("html").send(HOME_CAM_HTML);
   });

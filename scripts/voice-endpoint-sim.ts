@@ -64,7 +64,7 @@ async function simulate(file: string): Promise<void> {
   };
   const track = { readyState: "live", stop() {} };
   const context = {
-    window: { AudioContext, addEventListener() {} },
+    window: { AudioContext, addEventListener() {}, dispatchEvent() {} }, CustomEvent,
     document: { getElementById: () => element, addEventListener() {}, visibilityState: "visible" },
     localStorage: { getItem: () => "key" }, sessionStorage: { getItem: () => null, setItem() {} },
     navigator: { mediaDevices: { getUserMedia: () => Promise.resolve({ getAudioTracks: () => [track], getTracks: () => [track] }) } },

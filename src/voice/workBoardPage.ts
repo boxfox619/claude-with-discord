@@ -703,9 +703,11 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var WATCHED_MS = 400;         // 누가 보고 있을 때의 간격
   var FRAME_W = 640;
   var FRAME_TIMEOUT_MS = 10000;
-  var away = false, stream = null, starting = false, retryTimer = 0, loop = 0, frameTimer = 0, quietUntil = 0, lock = null, prev = null, hits = 0;
+  var STUCK_MS = 30000;         // 화면을 이만큼 못 보내면 카메라를 다시 켠다
+  var away = false, stream = null, starting = false, retryTimer = 0, loop = 0, frameTimer = 0, quietUntil = 0, sentAt = 0, lock = null, locking = false, prev = null, hits = 0;
   var rec = null, chunks = [], lastMotion = 0, clipStart = 0, lastEnd = 0;
   var small = document.createElement("canvas");
+  var big = document.createElement("canvas"); // 매번 새로 만들면 사파리 캔버스 메모리가 찬다
   small.width = W; small.height = H;
   var smallCtx = small.getContext("2d", { willReadFrequently: true });
 
@@ -739,6 +741,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
         prev = null; hits = 0;
         loop = setInterval(check, CHECK_MS);
         setNote("🏠 외출 모드 · 지켜보는 중");
+        sentAt = Date.now();
         frameTimer = setTimeout(sendFrame, 300);
       })
       .catch(function (e) {
@@ -760,7 +763,10 @@ export const WORK_BOARD_HTML = `<!doctype html>
   }
   function sendFrame() {
     if (!live() || video.readyState < 2) return nextFrame(FRAME_MS);
-    var c = document.createElement("canvas"), from = stream;
+    try { capture(); } catch (e) { nextFrame(FRAME_MS); }
+  }
+  function capture() {
+    var c = big, from = stream;
     c.width = FRAME_W; c.height = Math.round(FRAME_W * video.videoHeight / video.videoWidth);
     c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
     c.toBlob(function (b) {
@@ -776,6 +782,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
         .then(function (d) {
           clearTimeout(limit);
           if (from !== stream) return;
+          sentAt = Date.now();
           if (!rec) setNote("🏠 외출 모드 · 지켜보는 중");
           if (!d.away) return setAway(false);
           nextFrame(d.watched ? WATCHED_MS : FRAME_MS);
@@ -790,12 +797,14 @@ export const WORK_BOARD_HTML = `<!doctype html>
   }
   // 외출 중에는 화면이 저절로 꺼지지 않게 한다. 화면이 꺼지면 카메라도 멈춘다
   function keepAwake() {
-    if (lock || !navigator.wakeLock || document.visibilityState !== "visible") return;
+    if (lock || locking || !navigator.wakeLock || document.visibilityState !== "visible") return;
+    locking = true;
     navigator.wakeLock.request("screen").then(function (l) {
+      locking = false;
       if (!away) return l.release();
       lock = l;
       l.addEventListener("release", function () { if (lock === l) lock = null; });
-    }).catch(function () {});
+    }).catch(function () { locking = false; });
   }
   function moved() {
     smallCtx.drawImage(video, 0, 0, W, H);
@@ -839,7 +848,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
       if (blob.size) send("clip", blob);
       setNote(away ? "🏠 외출 모드 · 지켜보는 중" : "");
     };
-    rec.start(1000);
+    try { rec.start(1000); } catch (e) { rec = null; return; }
     setNote("🏠 외출 모드 · 움직임 녹화 중");
   }
   function setAway(next) {
@@ -858,7 +867,9 @@ export const WORK_BOARD_HTML = `<!doctype html>
         if (!d) return;
         if (d.away) quietUntil = Date.now() + (d.quietMs || 0); // 나가는 본인을 움직임으로 치지 않는다
         setAway(!!d.away);
-        if (away) { start(); keepAwake(); }
+        if (!away) return;
+        if (stream && Date.now() - sentAt > STUCK_MS) stop();
+        start(); keepAwake();
       })
       .catch(function () {});
   }

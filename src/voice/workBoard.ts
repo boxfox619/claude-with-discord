@@ -25,6 +25,11 @@ export function camViewKey(voiceToken: string): string {
   return createHmac("sha256", voiceToken).update("home-cam-view").digest("hex").slice(0, 40);
 }
 
+/** 아이폰에 넣을 외출·귀가 단축어를 내려받는 열쇠. 이 열쇠로 다른 것은 못 한다 */
+export function shortcutKey(voiceToken: string): string {
+  return createHmac("sha256", voiceToken).update("shortcut-download").digest("hex").slice(0, 40);
+}
+
 const DONE_TTL_MS = 24 * 3600 * 1000; // board.py 의 끝남 목록과 같은 기준
 
 export type BoardGroup = "decision" | "stop" | "run" | "done";
