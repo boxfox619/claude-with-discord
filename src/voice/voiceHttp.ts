@@ -7,13 +7,14 @@
  * GET /voice/board.json  작업 보드 상태 (Bearer <현황판 열쇠>. boardKey() 참고)
  * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
  * GET /voice/board/away  외출 모드인지 (Bearer <명령 열쇠>. 집이 비었는지라 주소에 남는 현황판 열쇠로는 주지 않는다)
- * POST /voice/board/hear?follow=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command"}
+ * POST /voice/board/hear?follow=0|1&cut=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command", "hold"?}
  * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
  * GET /voice/board/test.mp3  점검 소리 (아이패드 스피커로 틀어 마이크로 다시 듣게 한다)
  * POST /voice/board/cam?kind=alive|snap|clip  외출 모드 중 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
  * POST /voice/away {"on": true|false}  외출 모드 켜고 끄기 (Bearer <VOICE_API_TOKEN>)
  * GET /voice/hearing       최근에 들은 말과 아이패드 듣기 상태 (Bearer <VOICE_API_TOKEN>)
  * POST /voice/hearing/test {"text", "volume"?}  아이패드가 스피커로 틀 점검 소리를 만든다 (Bearer <VOICE_API_TOKEN>)
+ * POST /voice/hearing/test-audio?volume=  소리 파일(audio/*)을 그대로 점검 소리로 쓴다 (Bearer <VOICE_API_TOKEN>)
  * GET /voice/ca.crt      아이패드에 넣을 홈캠 인증서 (공개 인증서라 열쇠 없이 준다)
  * 카메라는 https 에서만 켜지므로 data/certs 에 인증서가 있으면 같은 화면을 https 로도 연다.
  */
@@ -40,6 +41,7 @@ const MAX_HEAR_UPLOAD = "1mb"; // 말 조각은 길어야 12초(약 400KB)
 const TEST_SOUND_MS = 30_000; // 점검 소리는 만든 뒤 이 시간 안에 화면이 가져가야 튼다
 const MAX_TEST_CHARS = 200;
 const MAX_TEST_PARTS = 4;
+const MAX_TEST_UPLOAD = "4mb";
 // 화면이 바뀌면 값이 달라져 열려 있던 아이패드 화면이 스스로 새로 받는다
 const BOARD_BUILD = createHash("sha1").update(WORK_BOARD_HTML).digest("hex").slice(0, 10);
 const BOARD_HTML = WORK_BOARD_HTML.replace("__BUILD__", BOARD_BUILD);
@@ -118,7 +120,9 @@ export function startVoiceHttp(
         res.json(result);
         return;
       }
+      const ttsStartedAt = Date.now();
       const audio = await generateAudio(extractTextForTTS(result.reply));
+      console.log(`[voice] tts in ${Date.now() - ttsStartedAt}ms (${result.reply.length}자)`);
       if (!audio) {
         res.json(result);
         return;
@@ -191,6 +195,11 @@ export function startVoiceHttp(
             res.status(429).json({ error: "받아 적기가 밀려 있습니다" });
             return;
           }
+          // 길이로 끊은 조각(cut)에서 부름이 들리면 명령이 잘렸을 수 있다. 화면이 다음 조각과 합쳐 다시 보낸다
+          if (req.query.cut === "1" && heard.wake) {
+            res.json({ heard: heard.text, wake: true, command: "", hold: true });
+            return;
+          }
           res.json({ heard: heard.text, wake: heard.wake, command: heard.command });
         })
         .catch((err) => {
@@ -254,6 +263,16 @@ export function startVoiceHttp(
       });
   });
 
+  // 잡음을 섞은 점검 소리처럼 미리 만든 소리 파일을 그대로 틀게 한다
+  app.post("/voice/hearing/test-audio", express.raw({ type: "audio/*", limit: MAX_TEST_UPLOAD }), (req, res) => {
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      res.status(400).json({ error: "소리 파일이 없습니다" });
+      return;
+    }
+    const volume = Math.min(Math.max(Number(req.query.volume) || 1, 0.01), 2);
+    testSound = { id: Date.now(), parts: [req.body], volume };
+    res.json({ test: testSound.id });
+  });
   app.post("/voice/away", (req, res) => {
     if (typeof req.body?.on !== "boolean") {
       res.status(400).json({ error: "on 은 true 나 false 여야 합니다" });

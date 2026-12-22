@@ -28,10 +28,12 @@ module.exports = {
     },
     {
       // 아이패드 음성 비서가 보낸 말소리를 받아 적는 위스퍼 서버 (src/voice/hear.ts 가 부른다). 이 Mac 안에서만 연다
+      // --vad: 말소리가 없는 조각은 받아 적지 않는다 (잡음에서 「클로드」를 지어내는 것을 막는다).
+      // 문턱 0.25·앞뒤 여유 600ms 는 소음 속 문장 첫머리 「클로드」가 잘리지 않는 값이다 (기본값은 16개 중 7개가 잘렸다)
       name: "whisper-stt",
       script: "/opt/homebrew/bin/whisper-server",
       interpreter: "none",
-      args: "-m /Users/boxfox/models/whisper/ggml-large-v3-turbo-q5_0.bin -l ko --host 127.0.0.1 --port 3860 -t 6",
+      args: "-m /Users/boxfox/models/whisper/ggml-large-v3-turbo-q5_0.bin -l ko --host 127.0.0.1 --port 3860 -t 6 --vad -vm /Users/boxfox/models/whisper/ggml-silero-v5.1.2.bin --vad-threshold 0.25 --vad-speech-pad-ms 600 --vad-min-silence-duration-ms 500",
       cwd: "/Users/boxfox/models/whisper",
       autorestart: true,
       watch: false,

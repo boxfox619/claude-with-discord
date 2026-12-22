@@ -17,8 +17,9 @@ const MAX_SECONDS = 20;
 const HEARD_KEEP = 60;
 const CLIP_KEEP = 30; // 부른 말이 어떻게 들렸는지 보려고 「클로드」가 든 조각만 몇 개 Mac 에 둔다 (돌려 쓴다)
 const OTHER_TEXT_CHARS = 40; // 부르지 않은 말은 앞머리만 기억한다 (집 안 대화를 남기지 않으려고)
-const REPORT_FIELDS = ["build", "state", "ctx", "mic", "rate", "floor", "peak", "sent", "heard", "error", "app", "mic_set", "played", "play_peak"];
+const REPORT_FIELDS = ["build", "state", "ctx", "mic", "rate", "floor", "peak", "sent", "heard", "error", "app", "mic_set", "played", "play_peak", "timing"];
 const REPORT_TEXT_CHARS = 120;
+const MIXED_BEFORE_CHARS = 4;
 const CLIP_DIR = resolve(process.cwd(), "data", "voice-heard");
 
 // 낱말로 떨어져 있을 때만 부름으로 본다 (클로즈업·클로드가 같은 말은 아니다)
@@ -57,14 +58,21 @@ export function cleanTranscript(raw: string): string {
 export function parseWake(text: string, follow = false): WakeResult {
   // 위스퍼가 먼저 읽힌 안내 문장을 그대로 뱉을 때가 있다
   if (text.includes("에게 말하는 음성 명령")) return { wake: false, command: "" };
+  let start = -1;
   let end = -1;
-  for (const match of text.matchAll(WAKE)) end = match.index + match[0].length;
+  for (const match of text.matchAll(WAKE)) {
+    start = match.index;
+    end = match.index + match[0].length;
+  }
   const strip = (part: string) => part.replace(WAKE, " ").replace(/\s+/g, " ").replace(EDGE_NOISE, "");
   if (end < 0) {
     const command = follow && !MADE_UP.test(text) ? text.replace(EDGE_NOISE, "") : "";
     return { wake: false, command: command.length >= 2 ? command : "" };
   }
-  return { wake: true, command: strip(text.slice(end)) };
+  const command = strip(text.slice(end));
+  // 부름 앞에 다른 말이 있으면 TV 나 옆 사람 말이 섞인 조각이다. 그때는 부름 뒤 첫 문장만 명령으로 받는다
+  const mixed = text.slice(0, start).replace(EDGE_NOISE, "").length >= MIXED_BEFORE_CHARS;
+  return { wake: true, command: mixed ? (command.match(/^.*?[.?!](?=\s|$)/)?.[0] ?? command) : command };
 }
 
 export function isUsableWav(wav: Buffer): boolean {
