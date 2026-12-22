@@ -205,7 +205,8 @@ export function startVoiceHttp(
     res.json(fresh && testSound ? { build: BOARD_BUILD, test: testSound.id, parts: testSound.parts.length, volume: testSound.volume } : { build: BOARD_BUILD, test: 0 });
   });
   app.get("/voice/board/test.mp3", requireTalkKey, (req, res) => {
-    const part = testSound?.parts[Number(req.query.part) || 0];
+    const fresh = testSound && Date.now() - testSound.id < TEST_SOUND_MS;
+    const part = fresh ? testSound?.parts[Number(req.query.part) || 0] : undefined;
     if (!part) {
       res.status(404).json({ error: "not found" });
       return;
@@ -249,6 +250,20 @@ export function startVoiceHttp(
       })
       .catch((err) => {
         console.error("[voice] test sound failed:", err instanceof Error ? err.message : err);
+        res.status(500).json({ error: "처리하지 못했습니다" });
+      });
+  });
+
+  app.post("/voice/away", (req, res) => {
+    if (typeof req.body?.on !== "boolean") {
+      res.status(400).json({ error: "on 은 true 나 false 여야 합니다" });
+      return;
+    }
+    homeCam
+      .setAway(req.body.on, "단축어")
+      .then(() => res.json({ away: homeCam.isAway() }))
+      .catch((err) => {
+        console.error("[homecam] away failed:", err);
         res.status(500).json({ error: "처리하지 못했습니다" });
       });
   });

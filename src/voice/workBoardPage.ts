@@ -198,12 +198,13 @@ export const WORK_BOARD_HTML = `<!doctype html>
   var TEST_GAP_MS = 2500;       // 점검 소리 토막 사이
   var STALL_MS = 6000;          // 이만큼 소리가 안 들어오면 마이크를 다시 켠다
   var MIC_RETRY_MS = 15000;
+  var HEAR_TIMEOUT_MS = 25000;  // 받아 적기 답이 이만큼 안 오면 버리고 다시 듣는다
   var ASK_TIMEOUT_MS = 130000;
   var BUSY_LIMIT_MS = 240000;   // 무슨 일이 있어도 이 시간 뒤엔 다시 듣는다
   var ANSWER_SHOW_MS = 90000;
   var REPLY_GAIN = 1.3;         // 답은 조금 크게 읽는다 (넘치는 소리는 압축기가 누른다)
   var AC = window.AudioContext || window.webkitAudioContext;
-  var away = false, busy = 0, hideTimer = 0, followTimer = 0;
+  var away = false, busy = 0, seq = 0, hideTimer = 0, followTimer = 0;
   var ctx = null, stream = null, nodes = [], starting = false, lastFrameAt = 0, micError = "", hearError = "";
   var floor = 0.002, voicedRun = 0, speaking = false, seg = [], segMs = 0, voicedMs = 0, silenceMs = 0, segLevel = 0, pre = [], preMs = 0;
   var gateUntil = 0, followUntil = 0, queue = [], sending = false, sent = 0, lastHeard = "", peak = 0, playPeak = 0, played = 0, source = null, testSeen = 0;
@@ -305,8 +306,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
     if (voiced) { voicedMs += ms; silenceMs = 0; } else silenceMs += ms;
     if (silenceMs < END_SILENCE_MS && segMs < MAX_SEG_MS) return;
     // 끊이지 않는 소리(환풍기·TV)는 주변 소음으로 삼아 다음부터 말로 보지 않는다
-    if (segMs >= MAX_SEG_MS) floor = Math.max(floor, segLevel / seg.length / OVER_FLOOR);
-    var done = seg, enough = voicedMs >= MIN_VOICED_MS;
+    if (segMs >= MAX_SEG_MS) floor = Math.max(floor, segLevel / seg.length / OVER_FLOOR * 1.5);
+    var done = { chunks: seg, ms: segMs }, enough = voicedMs >= MIN_VOICED_MS;
     resetSeg();
     if (enough) { queue.push(done); if (queue.length > 2) queue.shift(); pump(); }
     idle();
@@ -345,25 +346,32 @@ export const WORK_BOARD_HTML = `<!doctype html>
   function pump() {
     if (sending || !queue.length) return;
     if (busy) { queue = []; return; }
-    var follow = Date.now() < followUntil ? 1 : 0;
+    // 말을 시작한 때가 기다리는 시간 안이었으면 이어 말한 것으로 본다 (긴 말은 끝날 때 이미 시간이 지나 있다)
+    var item = queue.shift(), follow = Date.now() < followUntil + item.ms + 1500 ? 1 : 0;
+    var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, HEAR_TIMEOUT_MS);
     sending = true;
     fetch("/voice/board/hear?follow=" + follow, {
       method: "POST",
       headers: { Authorization: "Bearer " + talkKey(), "Content-Type": "audio/wav" },
-      body: wav(queue.shift())
+      body: wav(item.chunks),
+      signal: ctl.signal
     })
       .then(function (r) {
+        clearTimeout(limit);
         if (r.status === 401) throw new Error("🎙 열쇠가 맞지 않아요");
         if (!r.ok) throw new Error("🎙 받아 적기가 잠시 안 돼요 (" + r.status + ")");
         return r.json();
       })
       .then(function (d) {
-        sending = false; sent++; hearError = ""; lastHeard = d.heard || "";
+        sending = false; sent++; hearError = ""; lastHeard = (d.heard || "").slice(0, 200);
+        // 받아 적는 사이에 외출하거나 화면이 내려갔으면 답하지 않는다
+        if (away || document.visibilityState !== "visible") return idle();
         if (d.command) { followUntil = 0; queue = []; beep(880); return ask(d.command); }
         if (d.wake) waitMore();
         idle(); pump();
       })
       .catch(function (e) {
+        clearTimeout(limit);
         sending = false; queue = [];
         hearError = e.message && e.message.indexOf("🎙") === 0 ? e.message : "🎙 Mac 에 연결되지 않아요";
         setPill("off", hearError);
@@ -404,20 +412,18 @@ export const WORK_BOARD_HTML = `<!doctype html>
   }
 
   function ask(command) {
-    var id = ++busy; // 이 질문이 끝났는지는 id 로 가린다 (여러 경로에서 done 이 불려도 한 번만)
+    var id = busy = ++seq; // 이 질문이 끝났는지는 id 로 가린다. 번호는 다시 쓰지 않는다 (앞 질문의 늦은 타이머가 다음 질문을 끊지 않게)
+    var endTimer = 0;
     var ctl = new AbortController();
     var watchdog = setTimeout(function () { ctl.abort(); done(); }, BUSY_LIMIT_MS);
     var replyText = "";
     function done() {
       if (busy !== id) return;
       busy = 0;
-      clearTimeout(watchdog);
+      clearTimeout(watchdog); clearTimeout(endTimer);
       if (source) { source.onended = null; try { source.stop(); } catch (err) {} source = null; }
       gateUntil = Date.now() + AFTER_PLAY_MS;
-      // 비서가 되물었으면 「클로드」 없이 바로 답할 수 있게 잠깐 기다린다
-      if (/[?？]$/.test(replyText.trim())) followUntil = Date.now() + AFTER_PLAY_MS + FOLLOW_MS;
       idle();
-      setTimeout(idle, AFTER_PLAY_MS + FOLLOW_MS + 200);
     }
     function speak(text) {
       if (!window.speechSynthesis || !text) return done();
@@ -425,7 +431,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
       u.lang = "ko-KR"; u.onend = done; u.onerror = done;
       speechSynthesis.speak(u);
       // 소리 재생이 막히면 끝 신호가 안 올 수 있다
-      setTimeout(done, Math.min(text.length * 250 + 5000, 90000));
+      endTimer = setTimeout(done, Math.min(text.length * 250 + 5000, 90000));
     }
     function play(blob) {
       if (!ctx) return Promise.reject(new Error("no audio"));
@@ -439,6 +445,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
           if (busy !== id) return;
           playPeak = 0; played++;
           source = playBuffer(decoded, REPLY_GAIN, done);
+          // 재생 중에 전화·Siri 가 끼어들면 끝 신호가 안 온다
+          endTimer = setTimeout(done, decoded.duration * 1000 + 2000);
         });
     }
     setPill("busy", "생각 중…");
