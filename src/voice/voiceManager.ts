@@ -269,7 +269,18 @@ export class VoiceManager {
       return `지금 ${this.config.max_running_tasks}개가 돌고 있어 작업 #${id} 은 하나가 끝난 뒤 다시 보내야 합니다.`;
     }
     this.store.update(id, { status: "running", announced: false, finishedAt: undefined });
+    await this.restoreWorkerModel(task);
     return this.sendToThread(task.threadId, message);
+  }
+
+  /** 멈췄거나 시작 전에 끊긴 작업은 후속 지시 때 새 세션이 뜨므로 고른 모델을 다시 건다 */
+  private async restoreWorkerModel(task: VoiceTask): Promise<void> {
+    const model = this.workerModel(task);
+    if (!model || !task.threadId || this.sessions.getSession(task.threadId) || this.hasStoredSession(task.threadId)) return;
+    const thread = await this.fetchThread(task.threadId);
+    if (!thread) return;
+    if (thread.archived) await thread.setArchived(false).catch(() => {});
+    await this.sessions.setModel(task.threadId, model, model, thread);
   }
 
   async stopTask(id: number): Promise<string> {
@@ -350,6 +361,14 @@ export class VoiceManager {
     }
     if (resuming.length > 0) this.watchResumedTasks(resuming);
     this.pump().catch((err) => console.error("[voice] pump failed:", err));
+  }
+
+  private hasStoredSession(threadId: string): boolean {
+    try {
+      return Boolean(getMessageStore().getThreadSession(threadId));
+    } catch {
+      return false;
+    }
   }
 
   private isMarkedProcessing(threadId: string): boolean {

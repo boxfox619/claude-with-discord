@@ -1214,6 +1214,7 @@ export class SessionManager {
         const queued = session.messageQueue;
         this.sessions.delete(threadId);
         this.forgetSession(threadId);
+        if (session.model) this.pendingModels.set(threadId, session.model); // 고른 모델은 새 세션에도 쓴다
         handedOff = true;
         await this.sendMessage(
           threadId, channelId, projectPath, userMessage, thread,
