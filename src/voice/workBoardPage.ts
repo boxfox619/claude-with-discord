@@ -401,8 +401,8 @@ export const WORK_BOARD_HTML = `<!doctype html>
     var item = queue.shift(), before = pending;
     // 보내기를 미뤄 둔 명령이 있으면 그 뒤에 이어 붙여 통째로 다시 받아 적는다
     if (before) { item = join(before.item, item); while (queue.length && item.ms < MAX_COMMAND_MS) item = join(item, queue.shift()); }
-    // 이어 붙인 소리는 이미 부른 뒤라, 다시 받아 적을 때 「클로드」를 놓쳐도 명령으로 받는다
-    var follow = before ? 1 : Date.now() < followUntil + item.ms + 1500 ? 1 : 0;
+    // 명령을 이미 알아들은 뒤에는 이어 붙인 소리에서 「클로드」를 놓쳐도 명령으로 받는다
+    var follow = before && (before.command || before.follow) ? 1 : !before && Date.now() < followUntil + item.ms + 1500 ? 1 : 0;
     var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, HEAR_TIMEOUT_MS), sentGen = gen;
     sending = true;
     fetch("/voice/board/hear?follow=" + follow, {
@@ -427,7 +427,7 @@ export const WORK_BOARD_HTML = `<!doctype html>
           // 이어진 소리에 새 말이 없었으면(기침·잡음) 원래 말이 끝난 때부터 센다. 그런 소리가 길게 이어지거나 되풀이되면 더 기다리지 않는다
           var same = before && command && plain(command) === plain(before.command) ? before.same + 1 : 0;
           if (same) item.voiceEnd = before.item.voiceEnd;
-          pending = { item: item, command: command, open: !CLOSED.test(command), same: same, quiet: d.quiet, now: same > 1 || (same && item.cut) || item.ms >= MAX_COMMAND_MS };
+          pending = { item: item, follow: follow, command: command, open: !CLOSED.test(command), same: same, quiet: d.quiet, now: (same > 1 && !speaking && !voicedRun && !queue.length) || (same && item.cut) || item.ms >= MAX_COMMAND_MS };
           if (command) show(command, "");
           idle();
           return settle();
@@ -437,10 +437,10 @@ export const WORK_BOARD_HTML = `<!doctype html>
       })
       .catch(function (e) {
         clearTimeout(limit);
-        sending = false; queue = [];
-        // 뒷말을 받아 적지 못했어도 앞서 알아들은 명령은 보낸다
-        if (before && before.command && !away && sentGen === gen) { pending = before; pending.now = true; return settle(); }
-        dropPending();
+        sending = false;
+        // 뒷말을 받아 적지 못했어도 앞서 알아들은 명령은 보낸다. 아직 말하는 중이면 그 소리까지 붙여 다시 받아 적는다
+        if (before && before.command && !away && sentGen === gen) { pending = before; pending.item = item; pending.now = item.ms >= MAX_COMMAND_MS; return settle(); }
+        queue = []; dropPending();
         hearError = e.message && e.message.indexOf("🎙") === 0 ? e.message : "🎙 Mac 에 연결되지 않아요";
         setPill("off", hearError);
         setTimeout(idle, 5000);
