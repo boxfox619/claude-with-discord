@@ -6,6 +6,7 @@
  */
 import "../src/env.js";
 import { startVoiceHttp } from "../src/voice/voiceHttp.js";
+import { NightMode } from "../src/voice/nightMode.js";
 
 const manager = {
   ask: async (text: string) => ({
@@ -15,4 +16,6 @@ const manager = {
   }),
 };
 const homeCam = { isAway: () => false, receive: async () => false, setAway: async () => {} };
-startVoiceHttp(manager, homeCam, { host: process.env.VOICE_DEV_HOST ?? "127.0.0.1", port: 3861, httpsPort: 3862 });
+// NIGHT_START=22:40 NIGHT_END=22:45 처럼 주면 저절로 켜지고 꺼지는 것을 바로 볼 수 있다
+const nightMode = new NightMode(() => ({ night_start: process.env.NIGHT_START, night_end: process.env.NIGHT_END }));
+startVoiceHttp(manager, homeCam, nightMode, { host: process.env.VOICE_DEV_HOST ?? "127.0.0.1", port: 3861, httpsPort: 3862 });

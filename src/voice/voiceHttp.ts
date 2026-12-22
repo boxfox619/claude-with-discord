@@ -8,7 +8,7 @@
  * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
  *   ?parts=1 이면 첫 문장 소리만 주고(X-Reply-Id, X-Reply-Parts), 나머지는 GET /voice/board/reply.mp3?id=&part= 로 이어 받는다
  * GET /voice/board/away  외출 모드인지 (Bearer <명령 열쇠>. 집이 비었는지라 주소에 남는 현황판 열쇠로는 주지 않는다)
- * POST /voice/board/hear?follow=0|1&cut=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command", "hold"?}
+ * POST /voice/board/hear?follow=0|1  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command"}
  * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
  * GET /voice/board/test.mp3  점검 소리 (아이패드 스피커로 틀어 마이크로 다시 듣게 한다)
  * POST /voice/board/cam?kind=alive|snap|clip  외출 모드 중 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
@@ -16,6 +16,7 @@
  * GET /voice/hearing       최근에 들은 말과 아이패드 듣기 상태 (Bearer <VOICE_API_TOKEN>)
  * POST /voice/hearing/test {"text", "volume"?}  아이패드가 스피커로 틀 점검 소리를 만든다 (Bearer <VOICE_API_TOKEN>)
  * POST /voice/hearing/test-audio?volume=  소리 파일(audio/*)을 그대로 점검 소리로 쓴다 (Bearer <VOICE_API_TOKEN>)
+ * 야간 모드(nightMode.ts)면 답에 소리를 넣지 않는다. 현황판에는 {"reply", "quiet": true}, 단축어에는 소리 없는 mp3 를 준다
  * GET /voice/ca.crt      아이패드에 넣을 홈캠 인증서 (공개 인증서라 열쇠 없이 준다)
  * 카메라는 https 에서만 켜지므로 data/certs 에 인증서가 있으면 같은 화면을 https 로도 연다.
  */
@@ -31,6 +32,7 @@ import { boardKey, boardTalkKey, readWorkBoard } from "./workBoard.js";
 import { WORK_BOARD_HTML } from "./workBoardPage.js";
 import type { CamEvent, HomeCam } from "./homeCam.js";
 import { Hearing, isUsableWav } from "./hear.js";
+import { parseNightCommand, type NightMode } from "./nightMode.js";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
@@ -38,7 +40,7 @@ const DEFAULT_HTTPS_PORT = 3859;
 const CERT_DIR = resolve(process.cwd(), "data", "certs");
 const CAM_EVENTS: readonly CamEvent[] = ["alive", "snap", "clip"];
 const MAX_CAM_UPLOAD = "50mb"; // 사파리가 영상 비트레이트를 무시할 때가 있다. 큰 파일은 Mac 에만 남긴다
-const MAX_HEAR_UPLOAD = "1mb"; // 말 조각은 길어야 12초(약 400KB)
+const MAX_HEAR_UPLOAD = "2mb"; // 이어 붙인 명령은 길어야 50초(약 1.6MB)
 const TEST_SOUND_MS = 30_000; // 점검 소리는 만든 뒤 이 시간 안에 화면이 가져가야 튼다
 const MAX_TEST_CHARS = 200;
 const MAX_TEST_PARTS = 4;
@@ -46,6 +48,8 @@ const MAX_TEST_UPLOAD = "4mb";
 // 화면이 바뀌면 값이 달라져 열려 있던 아이패드 화면이 스스로 새로 받는다
 const BOARD_BUILD = createHash("sha1").update(WORK_BOARD_HTML).digest("hex").slice(0, 10);
 const BOARD_HTML = WORK_BOARD_HTML.replace("__BUILD__", BOARD_BUILD);
+// 0.2초짜리 소리 없는 mp3. 단축어는 mp3 를 받아야 다음으로 넘어간다
+const SILENT_MP3 = Buffer.from("//NExAAAAANIAAAAAExBTUU0LjFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExFMAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExKYAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExKwAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExKwAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExKwAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExKwAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExKwAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVTEFNRTQu//NExKwAAANIAAAAADFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NExKwAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV//NExKwAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV", "base64");
 const MAX_TEXT_CHARS = 2000;
 const REPLY_KEEP_MS = 5 * 60_000;
 const FIRST_PIECE_CHARS = 12; // 첫 토막은 짧게 (빨리 읽기 시작하려고)
@@ -88,6 +92,7 @@ interface VoiceHttpOptions {
 export function startVoiceHttp(
   manager: Pick<VoiceManager, "ask">,
   homeCam: Pick<HomeCam, "isAway" | "receive" | "setAway">,
+  night: Pick<NightMode, "status" | "set">,
   options: VoiceHttpOptions,
 ): Server[] {
   const token = process.env.VOICE_API_TOKEN?.trim();
@@ -141,9 +146,27 @@ export function startVoiceHttp(
       return;
     }
     try {
-      const result = await manager.ask(text);
+      // 야간 모드를 바꾸는 말은 음성 비서를 거치지 않고 바로 처리한다
+      const nightCommand = parseNightCommand(text);
+      if (nightCommand !== null) night.set(nightCommand);
+      const result =
+        nightCommand === null
+          ? await manager.ask(text)
+          : { reply: nightCommand ? "야간 모드를 켰어요. 답은 화면에 글로만 보여 드릴게요." : "야간 모드를 껐어요.", timedOut: false, elapsedMs: 0 };
       if (req.query.format === "json") {
         res.json(result);
+        return;
+      }
+      // 답을 만드는 사이에 밤이 됐거나 비서가 야간 모드를 바꿨을 수 있어 소리를 만들기 직전에 본다
+      const nightNow = night.status();
+      res.setHeader("X-Night", encodeURIComponent(JSON.stringify(nightNow)));
+      if (nightNow.on) {
+        if (req.query.parts === "1") {
+          res.json({ reply: result.reply, quiet: true });
+          return;
+        }
+        res.setHeader("X-Reply-Text", encodeURIComponent(result.reply.slice(0, MAX_HEADER_CHARS)));
+        res.type("audio/mpeg").send(SILENT_MP3);
         return;
       }
       const ttsStartedAt = Date.now();
@@ -248,12 +271,7 @@ export function startVoiceHttp(
             res.status(429).json({ error: "받아 적기가 밀려 있습니다" });
             return;
           }
-          // 길이로 끊은 조각(cut)에서 부름이 들리면 명령이 잘렸을 수 있다. 화면이 다음 조각과 합쳐 다시 보낸다
-          if (req.query.cut === "1" && heard.wake) {
-            res.json({ heard: heard.text, wake: true, command: "", hold: true });
-            return;
-          }
-          res.json({ heard: heard.text, wake: heard.wake, command: heard.command });
+          res.json({ heard: heard.text, wake: heard.wake, command: heard.command, night: night.status() });
         })
         .catch((err) => {
           console.error("[voice] hear failed:", err instanceof Error ? err.message : err);
@@ -264,7 +282,8 @@ export function startVoiceHttp(
   app.post("/voice/board/status", requireTalkKey, express.json({ limit: "5kb" }), (req, res) => {
     if (req.body && typeof req.body === "object" && !Array.isArray(req.body)) hearing.report(req.body);
     const fresh = testSound && Date.now() - testSound.id < TEST_SOUND_MS;
-    res.json(fresh && testSound ? { build: BOARD_BUILD, test: testSound.id, parts: testSound.parts.length, volume: testSound.volume } : { build: BOARD_BUILD, test: 0 });
+    const base = { build: BOARD_BUILD, night: night.status() };
+    res.json(fresh && testSound ? { ...base, test: testSound.id, parts: testSound.parts.length, volume: testSound.volume } : { ...base, test: 0 });
   });
   app.get("/voice/board/test.mp3", requireTalkKey, (req, res) => {
     const fresh = testSound && Date.now() - testSound.id < TEST_SOUND_MS;
@@ -284,10 +303,15 @@ export function startVoiceHttp(
   });
   app.use(express.json({ limit: "20kb" }));
 
+  // 점검 소리는 스피커로 크게 나가므로 야간 모드에서는 ?force=1 을 붙여야 튼다
+  app.use(["/voice/hearing/test", "/voice/hearing/test-audio"], (req, res, next) => {
+    if (!night.status().on || req.query.force === "1") return next();
+    res.status(409).json({ error: "야간 모드라 점검 소리를 틀지 않습니다 (?force=1)" });
+  });
   app.post("/voice/ask", answer);
   app.get("/voice/hearing", (_req, res) => {
     res.setHeader("Cache-Control", "no-store");
-    res.json({ build: BOARD_BUILD, ...hearing.snapshot() });
+    res.json({ build: BOARD_BUILD, night: night.status(), ...hearing.snapshot() });
   });
   app.post("/voice/hearing/test", (req, res) => {
     // "클로드 | 지금 몇 시야" 처럼 | 로 나누면 토막 사이를 띄워 튼다
