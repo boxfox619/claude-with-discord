@@ -10,6 +10,7 @@ export interface VoiceTask {
   id: number;
   title: string;
   instructions: string;
+  model?: string; // 맡길 때 고른 모델. 없으면 기본 모델
   status: VoiceTaskStatus;
   threadId?: string;
   createdAt: number;
@@ -73,11 +74,12 @@ export class VoiceTaskStore {
     return this.state.tasks.find((t) => t.threadId === threadId);
   }
 
-  add(title: string, instructions: string): VoiceTask {
+  add(title: string, instructions: string, model?: string): VoiceTask {
     const task: VoiceTask = {
       id: this.state.nextId,
       title,
       instructions,
+      ...(model ? { model } : {}),
       status: "queued",
       createdAt: Date.now(),
       announced: false,

@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { VoiceManager } from "./voiceManager.js";
 import type { VoiceTask } from "./taskStore.js";
+import { WORKER_MODEL_ALIASES } from "./workerModel.js";
 import { readWorkBoard, type BoardItem } from "./workBoard.js";
 
 const SUMMARY_CHARS = 400;
@@ -43,11 +44,12 @@ function minutesAgo(ts?: number): number | undefined {
   return ts ? Math.round((Date.now() - ts) / 60_000) : undefined;
 }
 
-function describeTask(task: VoiceTask, chars: number) {
+function describeTask(task: VoiceTask, model: string, chars: number) {
   return {
     id: task.id,
     title: task.title,
     status: task.status,
+    model,
     minutes_since_created: minutesAgo(task.createdAt),
     minutes_since_finished: minutesAgo(task.finishedAt),
     last_reply: task.lastReply?.slice(0, chars),
@@ -59,12 +61,20 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
 
   server.tool(
     "dispatch_task",
-    "Hand off a piece of work to a new Claude worker in its own Discord thread (#mac-pro-claude). Returns immediately. At most a few run at once; the rest wait in a queue.",
+    "Hand off a piece of work to a new Claude worker in its own Discord thread (#mac-pro-claude). Returns immediately. At most a few run at once; the rest wait in a queue. Optionally pick the worker's model: sonnet or haiku for light research and tidying up, opus for hard code or judgment.",
     {
       title: z.string().min(1).max(80).describe("Short Korean title for the thread, e.g. '블로그메이트 로그인 오류 확인'"),
       instructions: z.string().min(1).max(8000).describe("Complete standalone brief for the worker"),
+      model: z
+        .string()
+        .max(80)
+        .optional()
+        .describe(`Worker model: ${WORKER_MODEL_ALIASES.join(", ")}, or a full model ID such as claude-sonnet-5-6. Omit for the default model.`),
     },
-    async ({ title, instructions }) => textResult(await manager.dispatchTask(title, instructions)),
+    async ({ title, instructions, model }) => {
+      const { ok, text } = await manager.dispatchTask(title, instructions, model);
+      return { ...textResult(text), isError: !ok };
+    },
   );
 
   server.tool(
@@ -72,7 +82,7 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
     "List tasks dispatched from voice, newest first.",
     { include_finished: z.boolean().optional().describe("Include done/failed tasks (default true, last 10)") },
     async ({ include_finished }) => {
-      const tasks = manager.listTasks(include_finished ?? true).map((t) => describeTask(t, SUMMARY_CHARS));
+      const tasks = manager.listTasks(include_finished ?? true).map((t) => describeTask(t, manager.modelLabel(t), SUMMARY_CHARS));
       return textResult(tasks.length > 0 ? tasks : "맡긴 작업이 없습니다.");
     },
   );
@@ -83,7 +93,7 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
     { id: z.number().int().describe("Task id") },
     async ({ id }) => {
       const task = manager.getTask(id);
-      return textResult(task ? describeTask(task, DETAIL_CHARS) : `작업 ${id} 를 찾지 못했습니다.`);
+      return textResult(task ? describeTask(task, manager.modelLabel(task), DETAIL_CHARS) : `작업 ${id} 를 찾지 못했습니다.`);
     },
   );
 
