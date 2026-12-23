@@ -20,7 +20,7 @@ function createEcho(opts) {
   var ratio = opts.rate / RATE, micIn = decimator(), refIn = decimator();
   var refs = new Float32Array(KEEP), w = new Float32Array(TAPS), delay = opts.delay > 0 ? opts.delay : 0;
   var micPre = 0, refPre = 0, out = 0, leak = LEAK_START, heardEcho = 0, lost = 0, loud = MIN_LOUD, sumLeft = 0, sumEcho = 0;
-  var findMic = [], findRef = [], saved = opts.weights;
+  var findMic = [], findRef = [], saved = opts.weights, sumRest = 0, sumHeard = 0;
   if (delay && saved && saved.length === TAPS && saved.every(isFinite)) w = Float32Array.from(saved);
 
   // 끊김 없이 이어지는 자리에서 줄인다. 조각마다 자리를 새로 잡으면 두 소리의 시간이 조금씩 어긋난다
@@ -36,6 +36,7 @@ function createEcho(opts) {
     };
   }
   function rms(x) { var s = 0, i; for (i = 0; i < x.length; i++) s += x[i] * x[i]; return Math.sqrt(s / (x.length || 1)); }
+  function size(sum) { return Math.sqrt(sum * (1 - SPAN)).toFixed(5); }
   function push(list, x) {
     for (var i = 0; i + COARSE <= x.length; i += COARSE) list.push(x[i] + x[i + 1] + x[i + 2] + x[i + 3]);
   }
@@ -82,6 +83,7 @@ function createEcho(opts) {
     heardEcho = Math.max(echo, heardEcho * 0.6);  // 소리가 멎은 뒤에도 울림이 잠깐 남는다
     var limit = Math.max(heardEcho * leak * OVER_LEAK, floor * OVER_FLOOR, MIN_LEVEL);
     var voiced = leak < LEARNED && left > limit;
+    sumRest = sumRest * SPAN + left * left; sumHeard = sumHeard * SPAN + total * total;
     if (rms(ref) > 0.0005) {
       // 남은 소리가 평소보다 크면 사람 말이 섞인 것이다. 그만큼 조금만 배워서 말소리에 필터가 끌려가지 않게 한다
       v = Math.min(1, heardEcho * leak / (left || 1));
@@ -107,7 +109,7 @@ function createEcho(opts) {
     learned: function () { return leak < LEARNED; },
     // 잘 배운 필터만 내준다 (기기에 남겨 두고 다음에 이어 쓴다)
     weights: function () { return delay && leak <= SETTLED ? Array.from(w, function (v) { return Math.round(v * 1e6) / 1e6; }) : null; },
-    stats: function () { return "delay=" + delay + " leak=" + leak.toFixed(2); }
+    stats: function () { return "delay=" + delay + " leak=" + leak.toFixed(2) + " mic=" + size(sumHeard) + " rest=" + size(sumRest); } // 빼기 전과 뺀 뒤의 크기
   };
 }
 `;

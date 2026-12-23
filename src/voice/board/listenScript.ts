@@ -10,6 +10,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   var BUILD = "__BUILD__";      // 서버가 화면 내용으로 만든 값. 달라지면 새 화면을 받는다
   var RATE = 16000;             // Mac 으로 보내는 소리 (16kHz 모노)
   var FRAME = 4096;
+  var TAP_WAIT_MS = 3000;       // 오디오 스레드 준비가 이보다 늦으면 예전 방식으로 듣는다
   var START_FRAMES = 2;         // 연달아 이만큼 소리가 나야 말이 시작됐다고 본다
   var END_SILENCE_MS = 800;     // 이만큼 조용하면 조각을 끊어 미리 받아 적는다 (명령은 아래 시간까지 더 기다렸다가 보낸다)
   var DONE_WAIT_MS = 1800;      // 명령이 문장으로 끝났으면 말이 멎고 이만큼 뒤에 보낸다
@@ -56,7 +57,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   var chunkNo = 0, pending = null, pendingTimer = 0, tops = [0, 0, 0], gen = 0, turn = null;
   var floor = 0.002, steady = 0, recent = [], voicedRun = 0, speaking = false, seg = [], segMs = 0, voicedMs = 0, silenceMs = 0, segLevel = 0, segTop = 0, pre = [], preMs = 0;
   var gateUntil = 0, followUntil = 0, deadMs = 0, queue = [], sending = false, sent = 0, lastHeard = "", peak = 0, playPeak = 0, played = 0, lastTiming = "", source = null, testSeen = 0;
-  var echo = null, refBus = null, echoUntil = 0, fedAt = 0, callVoice = 0, during = false;
+  var echo = null, refBus = null, echoUntil = 0, fedAt = 0, frameNo = 0, fedNo = 0, callVoice = 0, during = false;
 
   // 야간 모드: 삑 소리도 답 소리도 내지 않고 글로만 보여 준다. 상태는 Mac 이 정하고 답할 때마다 알려 준다
   var night = false, nightBox = document.getElementById("night");
@@ -102,7 +103,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
 
   function resetSeg() { speaking = false; seg = []; segMs = 0; voicedMs = 0; silenceMs = 0; segLevel = 0; segTop = 0; voicedRun = 0; tops = [0, 0, 0]; }
   function stop() {
-    nodes.forEach(function (n) { try { n.disconnect(); } catch (err) {} });
+    nodes.forEach(function (n) { try { n.disconnect(); if (n.port) n.port.postMessage(0); } catch (err) {} });
     nodes = [];
     if (stream) stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); });
     stream = null; pre = []; preMs = 0; queue = []; dropPending();
@@ -133,16 +134,11 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
         });
         // 마이크를 잡은 뒤에 만들어야 아이패드가 누르지 않아도 소리를 풀어 준다
         if (!ctx) ctx = new AC();
-        var src = ctx.createMediaStreamSource(s), proc = ctx.createScriptProcessor(FRAME, 2, 1), mute = ctx.createGain(), both = ctx.createChannelMerger(2);
-        mute.gain.value = 0; // 처리기는 출력에 이어져 있어야 돈다. 마이크 소리가 스피커로 나가지 않게 0 으로
-        proc.onaudioprocess = onAudio;
-        refBus = ctx.createGain();
-        src.connect(both, 0, 0); refBus.connect(both, 0, 1); both.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
-        nodes = [src, refBus, both, proc, mute];
-        echo = createEcho({ rate: ctx.sampleRate, delay: Number(localStorage.getItem(DELAY_KEY)) || 0, weights: savedFilter(), onDelay: function (d) { localStorage.setItem(DELAY_KEY, String(d)); } });
         lastFrameAt = Date.now();
-        wakeSound();
-        report();
+        return tapReady().then(function (tap) {
+          if (stream !== s) return;
+          try { listenTo(s, tap); } catch (err) { if (!tap) throw err; tapBroken = true; listenTo(s, false); }
+        });
       })
       .catch(function (e) {
         starting = false;
@@ -151,13 +147,50 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
         setTimeout(start, MIC_RETRY_MS);
       });
   }
+  // 소리는 화면과 따로 도는 오디오 스레드에서 받는다. 화면 스레드에서 받으면(ScriptProcessor) 화면이 바쁠 때 조각이 빠져 답 소리를 빼는 필터가 어긋난다
+  var TAP = "registerProcessor('tap',class extends AudioWorkletProcessor{constructor(){super();this.clear();this.on=true;this.port.onmessage=()=>{this.on=false}}clear(){this.a=[new Float32Array(" + FRAME + "),new Float32Array(" + FRAME + ")];this.n=0}" +
+    "process(inputs){var x=inputs[0],size=x[0]?x[0].length:128,c;for(c=0;c<2;c++)if(x[c])this.a[c].set(x[c],this.n);this.n+=size;" +
+    "if(this.n>=" + FRAME + "){this.port.postMessage(this.a,[this.a[0].buffer,this.a[1].buffer]);this.clear()}return this.on}})";
+  var tapLoad = null, tapped = false, heardAny = false, tapBroken = false;
+  function tapReady() {
+    if (tapBroken || !ctx.audioWorklet || !window.AudioWorkletNode) return Promise.resolve(false);
+    if (!tapLoad) {
+      var url = URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }));
+      tapLoad = Promise.race([
+        ctx.audioWorklet.addModule(url).then(function () { return true; }, function () { return false; }),
+        new Promise(function (ok) { setTimeout(function () { ok(false); }, TAP_WAIT_MS); })
+      ]);
+    }
+    return tapLoad;
+  }
+  function tapNode() {
+    var node = new AudioWorkletNode(ctx, "tap", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 2, channelCountMode: "explicit" });
+    node.port.onmessage = function (m) {
+      if (nodes.indexOf(node) < 0) return; // 끈 뒤에 늦게 온 조각
+      onAudio({ inputBuffer: { numberOfChannels: 2, getChannelData: function (c) { return m.data[c]; } } });
+    };
+    return node;
+  }
+  function listenTo(s, tap) {
+    var src = ctx.createMediaStreamSource(s), proc = tap ? tapNode() : ctx.createScriptProcessor(FRAME, 2, 1), mute = ctx.createGain(), both = ctx.createChannelMerger(2);
+    mute.gain.value = 0; // 처리기는 출력에 이어져 있어야 돈다. 마이크 소리가 스피커로 나가지 않게 0 으로
+    if (!tap) proc.onaudioprocess = onAudio;
+    tapped = tap; heardAny = false;
+    refBus = ctx.createGain();
+    src.connect(both, 0, 0); refBus.connect(both, 0, 1); both.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+    nodes = [src, refBus, both, proc, mute];
+    echo = createEcho({ rate: ctx.sampleRate, delay: Number(localStorage.getItem(DELAY_KEY)) || 0, weights: savedFilter(), onDelay: function (d) { localStorage.setItem(DELAY_KEY, String(d)); } });
+    lastFrameAt = Date.now();
+    wakeSound();
+    report();
+  }
 
   // 소리 크기로 말의 시작과 끝을 가른다. 주변 소음 크기(floor)는 조용할 때마다 따라간다
   function onAudio(e) {
     var x = e.inputBuffer.getChannelData(0), n = x.length, sum = 0, i;
     for (i = 0; i < n; i++) sum += x[i] * x[i];
     var level = Math.sqrt(sum / n), ms = n / ctx.sampleRate * 1000, now = Date.now();
-    lastFrameAt = now;
+    lastFrameAt = now; heardAny = true; frameNo++;
     // 다른 앱이나 사파리 탭이 마이크를 쥐고 있으면 오류 없이 0 만 들어온다
     deadMs = level < 0.000001 ? deadMs + ms : 0;
     if (level > peak) peak = level;
@@ -222,8 +255,9 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   function cancelEcho(e, x, now) {
     if (!echo || e.inputBuffer.numberOfChannels < 2) return { ready: false };
     var ref = e.inputBuffer.getChannelData(1);
-    if (now - fedAt > 500) echo.begin();
-    fedAt = now;
+    // 이어진 조각이면 기준 신호를 지우지 않는다 (오디오 스레드에서 받을 때는 늦게 와도 빠진 것이 없다)
+    if (frameNo !== fedNo + 1 || (!tapped && now - fedAt > 500)) echo.begin();
+    fedAt = now; fedNo = frameNo;
     if (source) stage.level(loudness(ref) * 6);
     var got = echo.feed(x, ref, steady || floor);
     return { ready: echo.learned(), pcm: got.pcm, voiced: got.voiced };
@@ -586,7 +620,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   }
   function micSet() {
     var t = stream && stream.getAudioTracks()[0], c = t && t.getSettings ? t.getSettings() : null;
-    return c ? "ec=" + c.echoCancellation + " ns=" + c.noiseSuppression + " agc=" + c.autoGainControl : "";
+    return c ? "ec=" + c.echoCancellation + " ns=" + c.noiseSuppression + " agc=" + c.autoGainControl + " tap=" + (tapped ? 1 : 0) : "";
   }
   // 점검 소리가 여러 토막이면 사이를 띄워 튼다 (「클로드」만 부르고 잠시 뒤 말하는 경우를 보려고)
   function playTest(id, part, parts, volume) {
@@ -604,7 +638,11 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (busy || !talkKey() || document.visibilityState !== "visible") return;
     if (!live()) return start();
     if (ctx && ctx.state !== "running") return wakeSound();
-    if (Date.now() - lastFrameAt > STALL_MS) { stop(); return start(); }
+    if (Date.now() - lastFrameAt > STALL_MS) {
+      if (tapped && !heardAny && ctx && ctx.state === "running") tapBroken = true; // 오디오 스레드로 한 번도 못 받았으면 예전 방식으로 듣는다
+      stop();
+      return start();
+    }
     if (deadMs >= DEAD_MS) { idle(); stop(); deadMs = DEAD_MS; start(); }
     else if (pill.dataset.s === "off") idle();
   }, STATUS_MS);
