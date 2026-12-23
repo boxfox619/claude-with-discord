@@ -5,7 +5,9 @@ import { resolve } from "path";
 import { createInterface } from "readline";
 
 const SCRIPT = resolve(process.cwd(), "scripts", "tts-worker.py");
-const REPLY_TIMEOUT_MS = 10_000;
+// 긴 글은 오래 걸린다 (실측: 100자 3.8초, 400자 12초, 1000자 28초)
+const JOB_TIMEOUT_MS = (chars: number): number => 6_000 + chars * 35;
+const HANG_GRACE_MS = 2_000;
 
 interface Job {
   resolve: (audio: Buffer) => void;
@@ -28,7 +30,7 @@ function pythonOf(cli: string): string | null {
 
 function drop(target: Worker, reason: string): void {
   if (worker === target) worker = null;
-  target.process.kill();
+  target.process.kill("SIGKILL"); // 멈춘 프로세스는 SIGTERM 을 받지 못한다
   for (const job of target.jobs.values()) {
     clearTimeout(job.timer);
     job.reject(new Error(reason));
@@ -75,11 +77,10 @@ export function ttsViaWorker(cli: string, text: string, voice: string): Promise<
     warmTtsWorker(cli);
     const target = worker!;
     const id = ++lastId;
-    const timer = setTimeout(() => {
-      target.jobs.delete(id);
-      reject(new Error("tts worker timeout"));
-    }, REPLY_TIMEOUT_MS);
+    const timeoutMs = JOB_TIMEOUT_MS(text.length);
+    // 늦는 토막은 합성기가 스스로 그만두고 알린다. 그 말도 없으면 합성기가 멈춘 것이라 버린다
+    const timer = setTimeout(() => drop(target, "tts worker hung"), timeoutMs + HANG_GRACE_MS);
     target.jobs.set(id, { resolve: done, reject, timer });
-    target.process.stdin.write(`${JSON.stringify({ id, text, voice })}\n`);
+    target.process.stdin.write(`${JSON.stringify({ id, text, voice, timeout: timeoutMs / 1000 })}\n`);
   });
 }

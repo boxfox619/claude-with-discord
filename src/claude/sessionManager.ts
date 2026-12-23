@@ -156,18 +156,16 @@ export class SessionManager {
    * 음성 비서는 전역 규칙·스킬·훅·MCP 를 싣지 않는다 (실으면 첫 말부터 5만 7천 토큰, 안 실으면 5천 토큰)
    */
   private baseOptions(threadId: string, session: SessionInfo | undefined): Pick<Options, "systemPrompt" | "settingSources" | "strictMcpConfig" | "tools" | "thinking" | "effort"> {
-    const effort = session?.effort ?? this.pendingEfforts.get(threadId);
-    // CLI 는 xhigh 를 지원하지만 SDK 타입(EffortLevel)에는 아직 없어 캐스팅한다.
-    const chosen = effort ? { effort: effort as "high" } : {};
     if (!this.voiceProfile || !this.isVoiceThread(threadId)) {
-      return { systemPrompt: this.systemPromptFor(session), settingSources: ["user", "project"], ...chosen };
+      return { systemPrompt: this.systemPromptFor(session), settingSources: ["user", "project"] };
     }
     return {
       systemPrompt: this.voiceProfile.systemPrompt,
       settingSources: [],
       strictMcpConfig: true,
       tools: ["WebSearch"],
-      ...(effort ? chosen : { thinking: { type: "disabled" as const }, effort: "low" as const }),
+      // 디스코드에서 노력 수준을 고르면 그것을 따른다 (turnOptions)
+      ...(session?.effort ?? this.pendingEfforts.get(threadId) ? {} : { thinking: { type: "disabled" as const }, effort: "low" as const }),
     };
   }
 
@@ -679,6 +677,7 @@ export class SessionManager {
         ? { voice: { type: "sdk" as const, name: "voice", instance: this.voiceProfile.createMcpServer() } }
         : undefined;
     const model = session?.model ?? this.pendingModels.get(threadId) ?? (isVoice ? this.voiceProfile?.model : undefined);
+    const effort = session?.effort ?? this.pendingEfforts.get(threadId);
     return {
       cwd: projectPath,
       permissionMode: this.config.permission_mode,
@@ -694,6 +693,8 @@ export class SessionManager {
       ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
       ...(session?.sessionId ? { resume: session.sessionId } : {}),
       ...(model ? { model } : {}),
+      // CLI 는 xhigh 를 지원하지만 SDK 타입(EffortLevel)에는 아직 없어 캐스팅한다.
+      ...(effort ? { effort: effort as "high" } : {}),
     };
   }
 
@@ -886,6 +887,12 @@ export class SessionManager {
     keyRetries = 0,
   ): Promise<void> {
     if (this.isShuttingDown) return;
+    // 봇이 막 떠서 음성 비서가 아직 등록되지 않았을 때 음성 스레드에 온 글이 보통 세션으로 시작되면 하던 대화를 잃는다.
+    // 음성 대화는 저장된 폴더가 채널 폴더와 다르다
+    if (!this.voiceProfile && getConfig().voice?.enabled) {
+      const stored = this.readStoredSession(threadId);
+      if (stored && stored.projectPath !== projectPath) await Promise.race([this.voiceReady, sleep(VOICE_READY_WAIT_MS)]);
+    }
     projectPath = this.projectPathFor(threadId, projectPath);
     let session = this.sessions.get(threadId) ?? this.restoreSession(threadId, projectPath);
 
