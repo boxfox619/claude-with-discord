@@ -5,7 +5,10 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
   var note = document.getElementById("cam-note");
   var TALK_KEY = "voiceTalkKey";
   var W = 64, H = 48;           // 움직임은 작게 줄인 화면으로 비교한다
-  var PIXEL_DIFF = 14;          // 한 점이 바뀌었다고 볼 밝기 차이 (어두운 방은 차이가 작다)
+  var PIXEL_DIFF = 14;          // 한 점이 바뀌었다고 볼 밝기 차이
+  var DARK_DIFF = 8;            // 어두운 곳은 차이가 작아 여기서부터 밝기에 따라 PIXEL_DIFF 까지 올린다
+  var BUSY_STEP = 0.05;         // 한 점이 얼마나 자주 바뀌는지 쌓는 빠르기
+  var BUSY_LIMIT = 0.3;         // 이보다 자주 바뀌는 점(TV 화면, 선풍기)은 뺀다
   var MOTION_BLOB = 12;         // 바뀐 점이 이만큼 붙어 있으면 움직임 (흩어진 잡음은 치지 않는다)
   var MOTION_HITS = 2;          // 연달아 이만큼 보여야 움직임으로 친다 (잡음 거르기)
   var CHECK_MS = 400;
@@ -19,7 +22,7 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
   var FRAME_W = 640;
   var FRAME_TIMEOUT_MS = 10000;
   var STUCK_MS = 30000;         // 화면을 이만큼 못 보내면 카메라를 다시 켠다
-  var away = false, stream = null, starting = false, retryTimer = 0, loop = 0, frameTimer = 0, quietUntil = 0, sentAt = 0, lock = null, locking = false, prev = null, hits = 0;
+  var away = false, stream = null, starting = false, retryTimer = 0, loop = 0, frameTimer = 0, quietUntil = 0, sentAt = 0, lock = null, locking = false, prev = null, hits = 0, busy = null;
   var rec = null, chunks = [], lastMotion = 0, clipStart = 0, lastEnd = 0;
   var small = document.createElement("canvas");
   var big = document.createElement("canvas"); // 매번 새로 만들면 사파리 캔버스 메모리가 찬다
@@ -54,7 +57,7 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
         if (!away) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
         stream = s; video.srcObject = s; video.play().catch(function () {});
         s.getVideoTracks().forEach(function (t) { t.onended = function () { if (stream === s) { stop(); start(); } }; });
-        prev = null; hits = 0;
+        prev = null; busy = null; hits = 0;
         loop = setInterval(check, CHECK_MS);
         setNote("외출 모드 · 지켜보는 중");
         sentAt = Date.now();
@@ -130,14 +133,22 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
     ratios.sort(function (a, b) { return a - b; });
     return ratios[ratios.length >> 1];
   }
-  // 바뀐 점 가운데 서로 붙어 있는 가장 큰 덩어리의 크기. 밝기 보정 전후 모두 달라야 바뀐 점이다
-  function largestChange(cur, before) {
-    var gain = gainOf(cur, before), changed = new Uint8Array(cur.length), best = 0;
+  // 바뀐 점. 밝기 보정 전후 모두 달라야 하고, 늘 바뀌던 자리는 치지 않는다
+  function changedPoints(cur, before, often) {
+    var gain = gainOf(cur, before), changed = new Uint8Array(cur.length);
     for (var i = 0; i < cur.length; i++) {
-      if (Math.abs(cur[i] - before[i]) > PIXEL_DIFF && Math.abs(cur[i] - before[i] * gain) > PIXEL_DIFF) changed[i] = 1;
+      var limit = Math.min(PIXEL_DIFF, DARK_DIFF + Math.max(cur[i], before[i]) / 10);
+      var diff = Math.abs(cur[i] - before[i]) > limit && Math.abs(cur[i] - Math.min(255, before[i] * gain)) > limit;
+      if (diff && often[i] <= BUSY_LIMIT) changed[i] = 1;
+      often[i] += ((diff ? 1 : 0) - often[i]) * BUSY_STEP;
     }
+    return changed;
+  }
+  // 바뀐 점 가운데 서로 붙어 있는 가장 큰 덩어리의 크기
+  function largestChange(changed) {
+    var best = 0;
     function take(j, stack) { if (changed[j]) { changed[j] = 0; stack.push(j); } }
-    for (var start = 0; start < cur.length; start++) {
+    for (var start = 0; start < changed.length; start++) {
       if (!changed[start]) continue;
       var stack = [], size = 0;
       take(start, stack);
@@ -147,7 +158,7 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
         if (x > 0) take(at - 1, stack);
         if (x < W - 1) take(at + 1, stack);
         if (at >= W) take(at - W, stack);
-        if (at + W < cur.length) take(at + W, stack);
+        if (at + W < changed.length) take(at + W, stack);
       }
       if (size > best) best = size;
     }
@@ -159,7 +170,8 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
     for (var i = 0; i < W * H; i++) cur[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
     var had = prev;
     prev = cur;
-    return !!had && largestChange(cur, had) >= MOTION_BLOB;
+    if (!busy) busy = new Float32Array(W * H);
+    return !!had && largestChange(changedPoints(cur, had, busy)) >= MOTION_BLOB;
   }
   function check() {
     if (video.readyState < 2) return;
