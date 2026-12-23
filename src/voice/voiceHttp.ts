@@ -21,7 +21,8 @@
  * POST /voice/away {"on": true|false}  외출 모드 켜고 끄기 (Bearer <VOICE_API_TOKEN>)
  * GET /voice/hearing       최근에 들은 말과 아이패드 듣기 상태 (Bearer <VOICE_API_TOKEN>)
  * POST /voice/hearing/test {"text", "volume"?}  아이패드가 스피커로 틀 점검 소리를 만든다 (Bearer <VOICE_API_TOKEN>)
- * POST /voice/hearing/test-audio?volume=  소리 파일(audio/*)을 그대로 점검 소리로 쓴다 (Bearer <VOICE_API_TOKEN>)
+ * POST /voice/hearing/test-audio?volume=&record=1  소리 파일(audio/*)을 그대로 점검 소리로 쓴다. record 면 이어진 답의 마이크·스피커 소리를 한 번 모은다 (Bearer <VOICE_API_TOKEN>)
+ * GET /voice/hearing/echo-record  그렇게 모은 소리를 한 번 내주고 지운다 (Bearer <VOICE_API_TOKEN>)
  * 야간 모드(nightMode.ts)면 답에 소리를 넣지 않는다. 현황판에는 {"reply", "quiet": true}, 단축어에는 소리 없는 mp3 를 준다
  * GET /voice/shortcut/leave.shortcut|home.shortcut?k=  아이폰 외출·귀가 단축어 내려받기 (사파리로 열어야 해서 전용 열쇠를 주소에 넣는다)
  * GET /voice/ca.crt      아이패드에 넣을 홈캠 인증서 (공개 인증서라 열쇠 없이 준다)
@@ -58,6 +59,8 @@ const TEST_SOUND_MS = 30_000; // 점검 소리는 만든 뒤 이 시간 안에 �
 const MAX_TEST_CHARS = 200;
 const MAX_TEST_PARTS = 4;
 const MAX_TEST_UPLOAD = "4mb";
+const MAX_ECHO_RECORD = "16mb";
+const RECORD_WINDOW_MS = 180_000; // 시킨 뒤 이 시간이 지나 온 소리는 받지 않는다
 // 화면이 바뀌면 값이 달라져 열려 있던 아이패드 화면이 스스로 새로 받는다
 const BOARD_BUILD = createHash("sha1").update(WORK_BOARD_HTML).digest("hex").slice(0, 10);
 const BOARD_HTML = WORK_BOARD_HTML.replace("__BUILD__", BOARD_BUILD);
@@ -423,7 +426,10 @@ export function startVoiceHttp(
   });
 
   const hearing = new Hearing(() => options.board?.() ?? {});
-  let testSound: { id: number; parts: Buffer[]; volume: number; force: boolean } | null = null;
+  let testSound: { id: number; parts: Buffer[]; volume: number; force: boolean; record?: boolean } | null = null;
+  // 점검을 시켰을 때만 받는 소리. 디스크에 남기지 않는다
+  let echoRecord: Buffer | null = null;
+  let recordUntil = 0;
   const playableTest = () => (testSound && Date.now() - testSound.id < TEST_SOUND_MS && (testSound.force || !night.status().on) ? testSound : null);
   app.post(
     "/voice/board/hear",
@@ -465,7 +471,20 @@ export function startVoiceHttp(
     if (req.body && typeof req.body === "object" && !Array.isArray(req.body)) hearing.report(req.body);
     const test = playableTest();
     const base = { build: BOARD_BUILD, night: night.status() };
-    res.json(test ? { ...base, test: test.id, parts: test.parts.length, volume: test.volume } : { ...base, test: 0 });
+    res.json(test ? { ...base, test: test.id, parts: test.parts.length, volume: test.volume, record: test.record === true } : { ...base, test: 0 });
+  });
+  app.post("/voice/board/echo-record", requireTalkKey, express.raw({ type: () => true, limit: MAX_ECHO_RECORD }), (req, res) => {
+    if (Date.now() > recordUntil || !Buffer.isBuffer(req.body)) {
+      res.status(409).json({ error: "점검 중이 아닙니다" });
+      return;
+    }
+    recordUntil = 0;
+    const got: Buffer = req.body;
+    echoRecord = got;
+    setTimeout(() => {
+      if (echoRecord === got) echoRecord = null;
+    }, RECORD_WINDOW_MS).unref();
+    res.json({ ok: true });
   });
   app.get("/voice/board/test.mp3", requireTalkKey, (req, res) => {
     const part = playableTest()?.parts[Number(req.query.part) || 0];
@@ -528,8 +547,20 @@ export function startVoiceHttp(
       return;
     }
     const volume = Math.min(Math.max(Number(req.query.volume) || 1, 0.01), 2);
-    testSound = { id: Date.now(), parts: [req.body], volume, force: req.query.force === "1" };
+    const record = req.query.record === "1";
+    recordUntil = record ? Date.now() + RECORD_WINDOW_MS : 0;
+    echoRecord = null;
+    testSound = { id: Date.now(), parts: [req.body], volume, force: req.query.force === "1", record };
     res.json({ test: testSound.id });
+  });
+  app.get("/voice/hearing/echo-record", (_req, res) => {
+    if (!echoRecord) {
+      res.status(404).json({ error: "not found" });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.type("application/octet-stream").send(echoRecord);
+    echoRecord = null;
   });
   app.post("/voice/away", (req, res) => {
     if (typeof req.body?.on !== "boolean") {
