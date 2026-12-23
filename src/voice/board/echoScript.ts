@@ -16,6 +16,7 @@ function createEcho(opts) {
   var LEARNED = 0.45;                           // 남는 소리가 이 비율 아래로 줄어야 다 배웠다고 본다
   var LOST_FRAMES = 40;                         // 이만큼 소리가 났는데도 못 줄이면 배운 것을 믿지 않는다
   var MIN_LOUD = 0.05;                          // 말 첫머리의 아주 작은 소리로는 배우지 않는다. 잡음에 끌려 배워 둔 필터가 튄다
+  var CUT = 6000, WIDTH = 12;                   // 이보다 높은 소리는 버린다 (Hz). 아이패드 실녹음에서 가장 잘 빠진 값
   var KEEP = MAX_LAG * COARSE + TAPS + RATE;
   var ratio = opts.rate / RATE, micIn = decimator(), refIn = decimator();
   var refs = new Float32Array(KEEP), w = new Float32Array(TAPS), delay = opts.delay > 0 ? opts.delay : 0;
@@ -23,15 +24,25 @@ function createEcho(opts) {
   var findMic = [], findRef = [], saved = opts.weights, sumRest = 0, sumHeard = 0;
   if (delay && saved && saved.length === TAPS && saved.every(isFinite)) w = Float32Array.from(saved);
 
+  // 16kHz 로 줄이기 전에 높은 소리를 걸러 낸다. 그냥 평균 내면 높은 소리가 접혀 들어와 어떤 필터로도 빠지지 않는다 (아이패드 마이크는 높은 소리가 크다)
   // 끊김 없이 이어지는 자리에서 줄인다. 조각마다 자리를 새로 잡으면 두 소리의 시간이 조금씩 어긋난다
   function decimator() {
-    var pos = 0, sum = 0, count = 0;
+    var half = Math.ceil(WIDTH * ratio), size = half * 2 + 1, taps = new Float32Array(size), old = new Float32Array(size - 1), pos = 0, total = 0, i, t;
+    for (i = 0; i < size; i++) {
+      t = (i - half) * 2 * CUT / opts.rate;
+      taps[i] = (t ? Math.sin(Math.PI * t) / (Math.PI * t) : 1) * (0.54 + 0.46 * Math.cos(Math.PI * (i - half) / half));
+      total += taps[i];
+    }
+    for (i = 0; i < size; i++) taps[i] /= total;
     return function (x) {
-      var o = [], i;
-      for (i = 0; i < x.length; i++) {
-        sum += x[i]; count++; pos++;
-        if (pos >= ratio) { o.push(sum / count); pos -= ratio; sum = 0; count = 0; }
+      var all = new Float32Array(old.length + x.length), o = [], at, k, sum;
+      all.set(old); all.set(x, old.length);
+      for (; pos < x.length; pos += ratio) {
+        at = Math.floor(pos); sum = 0;
+        for (k = 0; k < size; k++) sum += taps[k] * all[at + k];
+        o.push(sum);
       }
+      pos -= x.length; old = all.slice(x.length);
       return Float32Array.from(o);
     };
   }
@@ -85,7 +96,7 @@ function createEcho(opts) {
     // 다 배우지 못했으면 시간이 바뀐 것일 수 있어 계속 다시 찾는다. 틀린 시간으로도 소리가 조금은 줄어서 줄어든 양만으로는 모른다
     if (leak >= LEARNED) find(mic, ref); else if (findMic.length) { findMic = []; findRef = []; }
     refs.copyWithin(0, n); refs.set(ref, KEEP - n);
-    if (!delay) return { pcm: mic, level: 0, voiced: false, echo: rms(ref) };
+    if (!delay) return { pcm: mic, level: 0, loud: 0, voiced: false, echo: rms(ref) };
     var got = filter(mic, 0), left = rms(got.err), echo = rms(got.est), total = rms(mic);
     heardEcho = Math.max(echo, heardEcho * 0.6);  // 소리가 멎은 뒤에도 울림이 잠깐 남는다
     var limit = Math.max(heardEcho * leak * OVER_LEAK, floor * OVER_FLOOR, MIN_LEVEL);
@@ -108,7 +119,9 @@ function createEcho(opts) {
     }
     var pcm = new Float32Array(n);
     for (i = 0; i < n; i++) { out = got.err[i] + EMPH * out; pcm[i] = out; }
-    return { pcm: pcm, level: left, voiced: voiced, echo: echo };
+    // 말소리 크기에서 덜 빠진 답 소리 몫을 뺀다. 더해 두면 멀리서 들린 TV 가 가까이서 한 말처럼 커진다
+    v = heardEcho * leak / (left || 1);
+    return { pcm: pcm, level: left, loud: rms(pcm) * Math.sqrt(Math.max(0, 1 - v * v)), voiced: voiced, echo: echo };
   }
   return {
     feed: feed,

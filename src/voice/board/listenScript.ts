@@ -200,7 +200,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (now < gateUntil || (window.speechSynthesis && speechSynthesis.speaking)) { if (speaking) resetSeg(); return; }
     var own = (source || now < echoUntil) ? cancelEcho(e, x, now) : null, pcm;
     if (own && !own.ready) { if (speaking) resetSeg(); return; } // 스피커 소리를 아직 못 가려낼 때는 듣지 않는다
-    if (own) { pcm = own.pcm; level = loudness(pcm); } else pcm = shrink(x, ctx.sampleRate);
+    if (own) { pcm = own.pcm; level = own.loud; } else pcm = shrink(x, ctx.sampleRate);
     pcm.no = ++chunkNo;
     // 환풍기처럼 한결같은 소음이 깔리면 그 크기를 바로 기준으로 삼는다. 안 그러면 소음 전체를 말로 알고 끝을 못 찾는다
     if (!own) recent.push(level);
@@ -264,7 +264,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (record && now > recordUntil) record = null;
     if (record && record.length / 3 * FRAME / ctx.sampleRate * 1000 < RECORD_MS) record.push(Float32Array.of(frameNo), Float32Array.from(x), Float32Array.from(ref));
     var got = echo.feed(x, ref, steady || floor);
-    return { ready: echo.learned(), pcm: got.pcm, voiced: got.voiced };
+    return { ready: echo.learned(), pcm: got.pcm, loud: got.loud, voiced: got.voiced };
   }
   function loudness(x) { var s = 0, i; for (i = 0; i < x.length; i++) s += x[i] * x[i]; return Math.sqrt(s / (x.length || 1)); }
   function shrink(x, rate) {
