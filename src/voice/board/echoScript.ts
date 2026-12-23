@@ -108,13 +108,14 @@ function createEcho(opts) {
       all.push(c = c > 0 && e > 0 ? c / Math.sqrt(e) : 0);
       if (c > best) { best = c; at = s; }
     }
-    if (!at || at === SLIP + back || Math.abs(at - SLIP) < 4) return null; // 거의 제자리면 밀린 것이 아니다
+    if (!at || at === SLIP + back) return null;
     // 꼭대기 양옆으로 표본 사이의 자리까지 어림한다
     var bend = all[at - 1] - 2 * best + all[at + 1], part = bend ? (all[at - 1] - all[at + 1]) / (2 * bend) : 0;
+    if (Math.abs(at - SLIP + part) < 0.2) return null; // 제자리면 밀린 것이 아니다
     var oldW = w, oldDelay = delay;
     delay -= at - SLIP; w = nudge(w, -part);
     var next = filter(mic, 0);
-    if (rms(next.err) < rms(got.err) * SLIP_GAIN) { if (opts.onDelay) opts.onDelay(delay); return next; }
+    if (rms(next.err) < rms(got.err) * SLIP_GAIN) { if (opts.onDelay) opts.onDelay(delay, true); return next; }
     w = oldW; delay = oldDelay;
     return null;
   }
