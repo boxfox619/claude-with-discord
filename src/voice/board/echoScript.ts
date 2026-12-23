@@ -1,7 +1,7 @@
 /**
  * 답을 읽는 동안에도 사용자의 말을 들으려고, 마이크 소리에서 스피커로 내보낸 소리를 빼는 코드(브라우저용 글).
  * 아이패드의 통화용 에코 제거는 멀리서 부르는 말까지 깎아서 켜지 않는다. 대신 내보낸 소리를 기준 신호로 받아 직접 뺀다.
- *   createEcho({ rate, delay, weights }) → { feed(mic, ref) → { pcm, level, voiced, echo }, forget(), weights(), stats() }
+ *   createEcho({ rate, delay, weights }) → { feed(mic, ref) → { pcm, level, loud, voiced, echo }, forget(), weights(), stats() }
  * weights 는 지난번에 배운 필터다. 이어 쓰면 화면을 새로 연 뒤 첫 답부터 말을 알아듣는다. 맞는지는 첫 소리에서 다시 확인한다.
  * 늦게 돌아오는 시간은 상관으로 찾고, 방의 울림은 NLMS 필터로 따라간다. 다 배우기 전에는 말로 보지 않는다.
  */
@@ -16,7 +16,7 @@ function createEcho(opts) {
   var LEARNED = 0.45;                           // 남는 소리가 이 비율 아래로 줄어야 다 배웠다고 본다
   var LOST_FRAMES = 40;                         // 이만큼 소리가 났는데도 못 줄이면 배운 것을 믿지 않는다
   var MIN_LOUD = 0.05;                          // 말 첫머리의 아주 작은 소리로는 배우지 않는다. 잡음에 끌려 배워 둔 필터가 튄다
-  var CUT = 6000, WIDTH = 12;                   // 이보다 높은 소리는 버린다 (Hz). 아이패드 실녹음에서 가장 잘 빠진 값
+  var CUT = 6000, WIDTH = 12;                   // 이보다 높은 소리는 버린다 (Hz). 아이패드 실녹음에서 5500~7000 이 비슷하게 잘 빠졌다
   var KEEP = MAX_LAG * COARSE + TAPS + RATE;
   var ratio = opts.rate / RATE, micIn = decimator(), refIn = decimator();
   var refs = new Float32Array(KEEP), w = new Float32Array(TAPS), delay = opts.delay > 0 ? opts.delay : 0;
@@ -106,7 +106,7 @@ function createEcho(opts) {
       // 남은 소리가 평소보다 크면 사람 말이 섞인 것이다. 그만큼 조금만 배워서 말소리에 필터가 끌려가지 않게 한다
       v = Math.min(1, heardEcho * leak / (left || 1));
       filter(mic, leak >= LEARNED ? MU : MU * v * v);
-      if (total > floor * 5) {
+      if (total > floor * 2.5) { // floor 는 거르기 전 크기라 total 보다 크다. 더 높이면 환풍기 소리에 배우지 못한다
         // 크게 난 소리를 기준으로 남는 비율을 낸다. 말로 본 조각은 비율을 끌어올리지 못하게 눌러 넣는다
         v = Math.min(left, voiced ? limit : left);
         i = leak > SETTLED ? FAST_SPAN : SPAN;
@@ -119,7 +119,7 @@ function createEcho(opts) {
     }
     var pcm = new Float32Array(n);
     for (i = 0; i < n; i++) { out = got.err[i] + EMPH * out; pcm[i] = out; }
-    // 말소리 크기에서 덜 빠진 답 소리 몫을 뺀다. 더해 두면 멀리서 들린 TV 가 가까이서 한 말처럼 커진다
+    // 말소리 크기에서 덜 빠진 답 소리 몫을 어림해 뺀다. 더해 두면 멀리서 들린 TV 가 가까이서 한 말처럼 커진다
     v = heardEcho * leak / (left || 1);
     return { pcm: pcm, level: left, loud: rms(pcm) * Math.sqrt(Math.max(0, 1 - v * v)), voiced: voiced, echo: echo };
   }
