@@ -8,8 +8,9 @@
  * POST /voice/board/ask  현황판 화면이 「클로드」 뒤 말을 보내는 곳 (Bearer <명령 열쇠>, 형식은 /voice/ask 와 같다)
  *   ?parts=1 이면 첫 문장 소리만 주고(X-Reply-Id, X-Reply-Parts), 나머지는 GET /voice/board/reply.mp3?id=&part= 로 이어 받는다
  * GET /voice/board/away  외출 모드인지 (Bearer <명령 열쇠>. 집이 비었는지라 주소에 남는 현황판 열쇠로는 주지 않는다)
- * POST /voice/board/hear?follow=0|1|2  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command", "mine"}
- *   follow 1 은 부름 없이 들린 새 말(사용자 목소리만 받는다), 2 는 이미 받은 명령에 이어 붙인 소리
+ * POST /voice/board/hear?follow=0|1|2|3  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command", "mine"}
+ *   follow 1 은 부름 없이 들린 새 말(사용자 목소리만 받는다), 2 는 이미 받은 명령에 이어 붙인 소리,
+ *   3 은 부르기만 한 조각에 이어 붙인 소리(이름이 들리면 0, 놓쳤으면 1 처럼 받는다)
  * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
  * GET /voice/board/test.mp3  점검 소리 (아이패드 스피커로 틀어 마이크로 다시 듣게 한다)
  * POST /voice/board/away {"on": false}  화면의 「집에 왔어요」 (Bearer <명령 열쇠>. 끄기만 된다)
@@ -67,6 +68,7 @@ const REPLY_KEEP_MS = 5 * 60_000;
 const FIRST_PIECE_CHARS = 12; // 첫 토막은 짧게 (빨리 읽기 시작하려고)
 const NEXT_PIECE_CHARS = 60;
 const MAX_PIECES = 6;
+const TTS_HEDGE_MS = 1_300; // 소리 만들기는 보통 1초 안팎인데 가끔 3~6초로 늘어진다
 
 /** 읽을 글을 문장 단위 토막으로 나눈다. 너무 짧은 문장은 다음 문장과 붙인다 */
 export function splitForSpeech(text: string): string[] {
@@ -84,6 +86,35 @@ export function splitForSpeech(text: string): string[] {
   }
   if (current.trim()) pieces.push(current.trim());
   return pieces.length > 0 ? pieces : [text];
+}
+
+/** 첫 토막이 늦으면 같은 소리를 한 번 더 청해 먼저 온 것을 쓴다. 둘 다 실패하면 null */
+export function firstOf(make: () => Promise<Buffer | null>, hedgeMs = TTS_HEDGE_MS): Promise<Buffer | null> {
+  return new Promise((done) => {
+    let running = 0;
+    let hedged = false;
+    const run = () => {
+      running++;
+      make()
+        .catch(() => null)
+        .then((audio) => {
+          running--;
+          if (!audio && !hedged) return hedge();
+          if (!audio && running > 0) return;
+          hedged = true; // 끝났으면 예비 요청을 내지 않는다
+          clearTimeout(timer);
+          done(audio);
+        });
+    };
+    const hedge = () => {
+      if (hedged) return;
+      hedged = true;
+      run();
+    };
+    const timer = setTimeout(hedge, hedgeMs);
+    run();
+    timer.unref();
+  });
 }
 const MIN_TOKEN_LENGTH = 24;
 const MAX_HEADER_CHARS = 800; // 한글은 URL 인코딩하면 9배로 커진다
@@ -233,7 +264,7 @@ export function startVoiceHttp(
       const spoken = extractTextForTTS(result.reply);
       // 현황판 화면(parts=1)에는 첫 문장 소리부터 주고 나머지는 이어서 가져가게 한다. 긴 답을 통째로 만들면 10초 넘게 조용하다
       const pieces = req.query.parts === "1" ? splitForSpeech(spoken) : [spoken];
-      const sounds = pieces.map((piece) => generateAudio(piece).catch(() => null));
+      const sounds = pieces.map((piece, i) => (i === 0 && req.query.parts === "1" ? firstOf(() => generateAudio(piece)) : generateAudio(piece).catch(() => null)));
       const audio = await sounds[0];
       console.log(`[voice] tts first ${Date.now() - ttsStartedAt}ms (${result.reply.length}자, ${pieces.length}토막)`);
       if (!audio) {
@@ -405,7 +436,7 @@ export function startVoiceHttp(
         return;
       }
       hearing
-        .hear(wav, req.query.follow === "1" ? "yes" : req.query.follow === "2" ? "joined" : "no")
+        .hear(wav, req.query.follow === "1" ? "yes" : req.query.follow === "2" ? "joined" : req.query.follow === "3" ? "called" : "no")
         .then((heard) => {
           if (!heard) {
             res.status(429).json({ error: "받아 적기가 밀려 있습니다" });

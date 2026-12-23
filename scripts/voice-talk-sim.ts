@@ -25,7 +25,7 @@ const rms = (x: Float32Array) => Math.sqrt(x.filter((v) => Math.abs(v) > 0.01).r
 const long = load("r16");
 const short = load("s_short");
 
-interface Scene { seconds: number; say: [number, string, number?][]; reply: (text: string, count: number) => Reply | null; check: (e: SimEvent[]) => boolean; learned?: "right" | "wrong" }
+interface Scene { seconds: number; say: [number, string, number?][]; reply: (text: string, count: number) => Reply | null; check: (e: SimEvent[]) => boolean; learned?: "right" | "wrong"; losesName?: boolean }
 const longReply = (afterMs: number): Reply => ({ afterMs, text: LONG_TEXT, pcm: long });
 const shortReply = (afterMs: number): Reply => ({ afterMs, text: SHORT_TEXT, pcm: short });
 const asks = (e: SimEvent[]) => e.filter((x) => x.type.startsWith("ask"));
@@ -45,6 +45,7 @@ const SCENES: Record<string, Scene> = {
   화면고정: { seconds: 40, say: [[1, "ask"], [17, "view"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" && has(e, "화면:view") },
   답중그만: { seconds: 35, say: [[1, "ask"], [22, "end"]], reply: () => longReply(2500), check: (e) => kinds(e) === "ask" && has(e, "stop") && e.filter((x) => x.type === "play").length === 1 },
   답중계속TV소리: { seconds: 75, say: [[1, "ask"], ...Array.from({ length: 15 }, (_, i): [number, string, number] => [14 + i * 4, "tv", 0.3])], reply: () => longReply(2500), check: (e) => kinds(e) === "ask" && e.filter((x) => x.type === "play").length <= 3 && has(e, "stop") },
+  부르고쉬었다말하기: { seconds: 35, losesName: true, say: [[1, "wake"], [1.8, "rustle", 0.5], [10, "next"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" && /모[레래]/.test(asks(e)[0].text) },
   부르기만하고잡음: { seconds: 45, say: [[1, "wake"], ...Array.from({ length: 5 }, (_, i): [number, string, number] => [8 + i * 4, "tv", 0.25])], reply: () => null, check: (e) => kinds(e) === "" && has(e, "화면:done") },
   작은TV소리: { seconds: 40, say: [[1, "ask"], [17, "tv", 0.2]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" },
   "TV:생각하는중": { seconds: 45, say: [[1, "ask"], [9, "tv"], [16, "tv"]], reply: () => shortReply(20000), check: (e) => kinds(e) === "ask" && !has(e, "stop") },
@@ -71,8 +72,15 @@ async function learnedStorage(kind: "right" | "wrong"): Promise<Map<string, stri
   return storage;
 }
 
+/** 부스럭거리는 소리. 말이 아닌데도 조각이 끝나지 않고 길이로 끊기게 한다 */
+function rustle(seconds: number): Float32Array {
+  let seed = 7;
+  const next = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  return Float32Array.from({ length: seconds * RATE }, (_, i) => (next() - 0.5) * (0.15 + 0.85 * Math.abs(Math.sin((i / RATE) * 9))));
+}
+
 function addVoice(mic: Float32Array, at: number, file: string, scale = 1): void {
-  const x = load(`s_${file}`);
+  const x = file === "rustle" ? rustle(8) : load(`s_${file}`);
   const gain = (VOICE_RMS * scale) / rms(x);
   x.forEach((v, i) => { if (at * RATE + i < mic.length) mic[at * RATE + i] += v * gain; });
 }
@@ -83,7 +91,7 @@ for (const [name, scene] of Object.entries(SCENES)) {
   const mic = quiet(scene.seconds);
   for (const [at, file, scale] of scene.say) addVoice(mic, at, file, scale);
   const storage = scene.learned ? await learnedStorage(scene.learned) : undefined;
-  const { events, heard } = await runBoard({ mic, echoGain, reply: scene.reply, storage });
+  const { events, heard } = await runBoard({ mic, echoGain, reply: scene.reply, storage, losesName: scene.losesName });
   console.log(`${scene.check(events) ? "OK " : "BAD"} ${name}`);
   if (!scene.check(events) || process.env.VERBOSE) {
     console.log(events.map((e) => `    ${(e.at / 1000).toFixed(1)}s ${e.type} ${e.text}`).join("\n"), "\n    들음:", heard.join(" | "));
