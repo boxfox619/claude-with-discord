@@ -17,6 +17,7 @@ function createEcho(opts) {
   var LOST_FRAMES = 40;                         // 이만큼 소리가 났는데도 못 줄이면 배운 것을 믿지 않는다
   var MIN_LOUD = 0.05;                          // 말 첫머리의 아주 작은 소리로는 배우지 않는다. 잡음에 끌려 배워 둔 필터가 튄다
   var CUT = 6000, WIDTH = 12;                   // 이보다 높은 소리는 버린다 (Hz). 아이패드 실녹음에서 5500~7000 이 비슷하게 잘 빠졌다
+  var SLIP = 400, SLIP_GAIN = 0.7;             // 답을 틀 때마다 재생 시각이 몇 ms 씩 밀린다. 이 표본 수 안에서 다시 맞추고, 남는 소리가 이만큼 줄어야 받아들인다
   var KEEP = MAX_LAG * COARSE + TAPS + RATE;
   var ratio = opts.rate / RATE, micIn = decimator(), refIn = decimator();
   var refs = new Float32Array(KEEP), w = new Float32Array(TAPS), delay = opts.delay > 0 ? opts.delay : 0;
@@ -91,6 +92,45 @@ function createEcho(opts) {
     }
     return { err: err, est: est };
   }
+  // 배운 필터는 맞는데 재생 시각만 밀렸으면 그만큼 옮긴다. 사람 말이 섞인 것이면 옮겨도 줄지 않아 그대로 둔다
+  function realign(mic, got) {
+    var n = mic.length, base = KEEP - n - delay, back = Math.min(SLIP, delay - 1), est = new Float32Array(n + SLIP + back), i, k, y, s, c, e = 0, best = 0, at = 0, all = [];
+    for (i = 0; i < est.length; i++) {
+      y = 0;
+      for (k = 0; k < TAPS; k++) y += w[k] * refs[base - SLIP + i - k];
+      est[i] = y;
+      if (i < n) e += y * y;
+    }
+    for (s = 0; s <= SLIP + back; s++) {
+      if (s) e += est[s + n - 1] * est[s + n - 1] - est[s - 1] * est[s - 1];
+      c = 0;
+      for (i = 0; i < n; i++) c += mic[i] * est[s + i];
+      all.push(c = c > 0 && e > 0 ? c / Math.sqrt(e) : 0);
+      if (c > best) { best = c; at = s; }
+    }
+    if (!at || at === SLIP + back || Math.abs(at - SLIP) < 4) return null; // 거의 제자리면 밀린 것이 아니다
+    // 꼭대기 양옆으로 표본 사이의 자리까지 어림한다
+    var bend = all[at - 1] - 2 * best + all[at + 1], part = bend ? (all[at - 1] - all[at + 1]) / (2 * bend) : 0;
+    var oldW = w, oldDelay = delay;
+    delay -= at - SLIP; w = nudge(w, -part);
+    var next = filter(mic, 0);
+    if (rms(next.err) < rms(got.err) * SLIP_GAIN) { if (opts.onDelay) opts.onDelay(delay); return next; }
+    w = oldW; delay = oldDelay;
+    return null;
+  }
+  // 필터를 표본 하나보다 작은 만큼 뒤로 민다
+  function nudge(x, by) {
+    var o = new Float32Array(x.length), i, k, t, sum;
+    for (i = 0; i < x.length; i++) {
+      sum = 0;
+      for (k = Math.max(0, i - 12); k <= Math.min(x.length - 1, i + 12); k++) {
+        t = i - k - by;
+        sum += x[k] * (Math.abs(t) < 1e-6 ? 1 : Math.sin(Math.PI * t) / (Math.PI * t) * (0.5 + 0.5 * Math.cos(Math.PI * t / 13)));
+      }
+      o[i] = sum;
+    }
+    return o;
+  }
   function feed(micRaw, refRaw, floor) {
     var mic = micIn(micRaw), ref = refIn(refRaw), n = mic.length, i, v;
     for (i = 0; i < n; i++) { v = mic[i]; mic[i] = v - EMPH * micPre; micPre = v; v = ref[i]; ref[i] = v - EMPH * refPre; refPre = v; }
@@ -105,6 +145,16 @@ function createEcho(opts) {
     var got = filter(mic, 0), left = rms(got.err), echo = rms(got.est), total = rms(mic);
     heardEcho = Math.max(echo, heardEcho * 0.6);  // 소리가 멎은 뒤에도 울림이 잠깐 남는다
     var limit = Math.max(heardEcho * leak * OVER_LEAK, floor * OVER_FLOOR, MIN_LEVEL);
+    if (echo > 0 && (leak >= LEARNED || left > limit) && rms(ref) > 0.0005) {
+      var fixed = realign(mic, got);
+      if (fixed) {
+        got = fixed; left = rms(got.err); echo = rms(got.est); heardEcho = Math.max(echo, heardEcho);
+        // 옮긴 직후에는 덜 맞은 만큼 남는다. 그 몫을 사람 말로 보지 않게 비율을 올려 두면 배우면서 다시 내려간다
+        v = Math.min(left / (heardEcho || 1), SETTLED);
+        if (v > leak) { leak = v; sumLeft = sumEcho * v * v; }
+        limit = Math.max(heardEcho * leak * OVER_LEAK, floor * OVER_FLOOR, MIN_LEVEL);
+      }
+    }
     var voiced = leak < LEARNED && left > limit;
     sumRest = sumRest * SPAN + left * left; sumHeard = sumHeard * SPAN + total * total;
     if (rms(ref) > 0.0005) {
