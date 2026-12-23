@@ -114,7 +114,7 @@ export async function runBoard({ mic, echoGain = 0, reply, storage = new Map(), 
   const window = { AudioContext, boardStage: stage, addEventListener() {}, dispatchEvent() {} };
   const context = {
     window, CustomEvent: class {}, document: { getElementById: () => element, addEventListener() {}, visibilityState: "visible" },
-    localStorage: { getItem: (k: string) => (k === "voiceTalkKey" ? "key" : storage.get(k) ?? null), setItem: (k: string, v: string) => storage.set(k, v) }, sessionStorage: { getItem: () => null, setItem() {} },
+    localStorage: { getItem: (k: string) => (k === "voiceTalkKey" ? "key" : storage.get(k) ?? null), setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) }, sessionStorage: { getItem: () => null, setItem() {} },
     navigator: { mediaDevices: { getUserMedia: () => Promise.resolve({ getAudioTracks: () => [track], getTracks: () => [track] }) } },
     Date: FakeDate, setTimeout: later, clearTimeout: (id: number) => timers.delete(id), setInterval() {},
     fetch: fakeFetch, AbortController, console,
