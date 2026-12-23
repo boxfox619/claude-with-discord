@@ -34,6 +34,8 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   var FOLLOW_MS = 8000;         // 「클로드」만 부른 뒤 다음 말을 기다리는 시간
   var AFTER_PLAY_MS = 400;      // 답 소리가 끝난 뒤 울림이 가라앉는 시간
   var STATUS_MS = 10000;
+  var RECORD_MS = 20000;        // 점검을 시킨 답에서만 마이크와 스피커 소리를 이만큼 모아 Mac 에 보낸다
+  var RECORD_WINDOW_MS = 120000; // 이 안에 답이 이어지지 않으면 모으지 않는다 (나중의 평소 답이 녹음되지 않게)
   var TEST_GAP_MS = 2500;       // 점검 소리 토막 사이
   var STALL_MS = 6000;          // 이만큼 소리가 안 들어오면 마이크를 다시 켠다
   var MIC_RETRY_MS = 15000;
@@ -57,7 +59,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   var chunkNo = 0, pending = null, pendingTimer = 0, tops = [0, 0, 0], gen = 0, turn = null;
   var floor = 0.002, steady = 0, recent = [], voicedRun = 0, speaking = false, seg = [], segMs = 0, voicedMs = 0, silenceMs = 0, segLevel = 0, segTop = 0, pre = [], preMs = 0;
   var gateUntil = 0, followUntil = 0, deadMs = 0, queue = [], sending = false, sent = 0, lastHeard = "", peak = 0, playPeak = 0, played = 0, lastTiming = "", source = null, testSeen = 0;
-  var echo = null, refBus = null, echoUntil = 0, fedAt = 0, frameNo = 0, fedNo = 0, callVoice = 0, during = false;
+  var echo = null, refBus = null, echoUntil = 0, fedAt = 0, frameNo = 0, fedNo = 0, callVoice = 0, during = false, record = null, recordUntil = 0;
 
   // 야간 모드: 삑 소리도 답 소리도 내지 않고 글로만 보여 준다. 상태는 Mac 이 정하고 답할 때마다 알려 준다
   var night = false, nightBox = document.getElementById("night");
@@ -259,6 +261,8 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (frameNo !== fedNo + 1 || (!tapped && now - fedAt > 500)) echo.begin();
     fedAt = now; fedNo = frameNo;
     if (source) stage.level(loudness(ref) * 6);
+    if (record && now > recordUntil) record = null;
+    if (record && record.length / 3 * FRAME / ctx.sampleRate * 1000 < RECORD_MS) record.push(Float32Array.of(frameNo), Float32Array.from(x), Float32Array.from(ref));
     var got = echo.feed(x, ref, steady || floor);
     return { ready: echo.learned(), pcm: got.pcm, voiced: got.voiced };
   }
@@ -614,9 +618,17 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
           sessionStorage.setItem("boardBuild", d.build);
           return location.reload();
         }
-        if (d.test && d.test !== testSeen) { testSeen = d.test; playTest(d.test, 0, d.parts || 1, d.volume || 1); }
+        if (d.test && d.test !== testSeen) { testSeen = d.test; record = d.record ? [] : null; recordUntil = Date.now() + RECORD_WINDOW_MS; playTest(d.test, 0, d.parts || 1, d.volume || 1); }
       })
       .catch(function () {});
+  }
+  // 점검을 시켰을 때만: 답을 읽는 동안 모은 소리를 한 번 보낸다 (조각마다 번호, 마이크, 스피커)
+  function sendRecord() {
+    if (record && Date.now() > recordUntil) record = null;
+    if (!record || !record.length || source || turn) return; // 답이 다 끝난 뒤에 보낸다
+    var body = new Blob(record);
+    record = null;
+    fetch("/voice/board/echo-record", { method: "POST", headers: { Authorization: "Bearer " + talkKey(), "Content-Type": "application/octet-stream" }, body: body }).catch(function () {});
   }
   function micSet() {
     var t = stream && stream.getAudioTracks()[0], c = t && t.getSettings ? t.getSettings() : null;
@@ -635,6 +647,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
   }
   setInterval(function () {
     report();
+    sendRecord();
     if (busy || !talkKey() || document.visibilityState !== "visible") return;
     if (!live()) return start();
     if (ctx && ctx.state !== "running") return wakeSound();
