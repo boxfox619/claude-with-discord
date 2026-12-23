@@ -14,12 +14,12 @@ function createEcho(opts) {
   var LEAK_START = 1, LEAK_MIN = 0.04, OVER_LEAK = 1.8, OVER_FLOOR = 2.8, MIN_LEVEL = 0.00006;
   var FAST_SPAN = 0.88, SETTLED = 0.2;          // 배우는 동안에는 처음의 나쁜 값을 빨리 잊는다
   var LEARNED = 0.45;                           // 남는 소리가 이 비율 아래로 줄어야 다 배웠다고 본다
-  var LOST_FRAMES = 40;                         // 이만큼 소리가 났는데도 못 줄이면 시간을 다시 찾는다
+  var LOST_FRAMES = 40;                         // 이만큼 소리가 났는데도 못 줄이면 배운 것을 믿지 않는다
   var MIN_LOUD = 0.05;                          // 말 첫머리의 아주 작은 소리로는 배우지 않는다. 잡음에 끌려 배워 둔 필터가 튄다
   var KEEP = MAX_LAG * COARSE + TAPS + RATE;
   var ratio = opts.rate / RATE, micIn = decimator(), refIn = decimator();
   var refs = new Float32Array(KEEP), w = new Float32Array(TAPS), delay = opts.delay > 0 ? opts.delay : 0;
-  var micPre = 0, refPre = 0, out = 0, leak = LEAK_START, heardEcho = 0, lost = 0, loud = MIN_LOUD, sumLeft = 0, sumEcho = 0;
+  var micPre = 0, refPre = 0, out = 0, leak = LEAK_START, heardEcho = 0, loud = MIN_LOUD, sumLeft = 0, sumEcho = 0, match = 0, matchAt = 0, moved = 0, lost = 0;
   var findMic = [], findRef = [], saved = opts.weights, sumRest = 0, sumHeard = 0;
   if (delay && saved && saved.length === TAPS && saved.every(isFinite)) w = Float32Array.from(saved);
 
@@ -53,9 +53,15 @@ function createEcho(opts) {
       if (Math.abs(c) > best) { best = Math.abs(c); at = lag; }
     }
     findMic = []; findRef = [];
-    if (best / Math.sqrt(em * er || 1) < MIN_MATCH) return;
-    delay = Math.max(1, at * COARSE - LEAD);
-    w = new Float32Array(TAPS); leak = LEAK_START; lost = 0; loud = MIN_LOUD; sumLeft = 0; sumEcho = 0;
+    match = best / Math.sqrt(em * er || 1); matchAt = at * COARSE;
+    if (match < MIN_MATCH) return;
+    at = Math.max(1, at * COARSE - LEAD);
+    // 지금 필터가 덮는 자리면 배우던 것을 이어 간다. 벗어났어도 두 번 이어 같은 자리일 때만 옮긴다 (반사음과 번갈아 잡혀 자꾸 지우지 않게)
+    var known = delay && at - delay >= -LEAD / 2 && at - delay <= TAPS / 2, again = Math.abs(at - moved) <= LEAD / 2;
+    moved = known ? 0 : at;
+    if (known || (delay && !again)) return;
+    delay = at; lost = 0;
+    w = new Float32Array(TAPS); leak = LEAK_START; loud = MIN_LOUD; sumLeft = 0; sumEcho = 0;
     if (opts.onDelay) opts.onDelay(delay);
   }
   function filter(mic, mu) {
@@ -75,8 +81,9 @@ function createEcho(opts) {
   }
   function feed(micRaw, refRaw, floor) {
     var mic = micIn(micRaw), ref = refIn(refRaw), n = mic.length, i, v;
-    if (!delay) find(mic, ref);
     for (i = 0; i < n; i++) { v = mic[i]; mic[i] = v - EMPH * micPre; micPre = v; v = ref[i]; ref[i] = v - EMPH * refPre; refPre = v; }
+    // 다 배우지 못했으면 시간이 바뀐 것일 수 있어 계속 다시 찾는다. 틀린 시간으로도 소리가 조금은 줄어서 줄어든 양만으로는 모른다
+    if (leak >= LEARNED) find(mic, ref); else if (findMic.length) { findMic = []; findRef = []; }
     refs.copyWithin(0, n); refs.set(ref, KEEP - n);
     if (!delay) return { pcm: mic, level: 0, voiced: false, echo: rms(ref) };
     var got = filter(mic, 0), left = rms(got.err), echo = rms(got.est), total = rms(mic);
@@ -93,9 +100,10 @@ function createEcho(opts) {
         v = Math.min(left, voiced ? limit : left);
         i = leak > SETTLED ? FAST_SPAN : SPAN;
         sumLeft = sumLeft * i + v * v; sumEcho = sumEcho * i + heardEcho * heardEcho;
-        leak = Math.max(LEAK_MIN, Math.min(1, Math.sqrt(sumLeft / (sumEcho || 1))));
+        leak = Math.max(LEAK_MIN, Math.min(1, sumEcho > 0 ? Math.sqrt(sumLeft / sumEcho) : 1));
+        // 다 배운 줄 알았는데 계속 못 줄이면 처음부터 다시 본다
         lost = left > total * 0.7 ? lost + 1 : 0;
-        if (lost > LOST_FRAMES) { delay = 0; lost = 0; }
+        if (lost > LOST_FRAMES) { lost = 0; leak = LEAK_START; sumLeft = 0; sumEcho = 0; }
       }
     }
     var pcm = new Float32Array(n);
@@ -109,7 +117,7 @@ function createEcho(opts) {
     learned: function () { return leak < LEARNED; },
     // 잘 배운 필터만 내준다 (기기에 남겨 두고 다음에 이어 쓴다)
     weights: function () { return delay && leak <= SETTLED ? Array.from(w, function (v) { return Math.round(v * 1e6) / 1e6; }) : null; },
-    stats: function () { return "delay=" + delay + " leak=" + leak.toFixed(2) + " mic=" + size(sumHeard) + " rest=" + size(sumRest); } // 빼기 전과 뺀 뒤의 크기
+    stats: function () { return "delay=" + delay + " leak=" + leak.toFixed(2) + " mic=" + size(sumHeard) + " rest=" + size(sumRest) + " match=" + match.toFixed(2) + "@" + matchAt; } // 빼기 전과 뺀 뒤의 크기
   };
 }
 `;

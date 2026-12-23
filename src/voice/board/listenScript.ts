@@ -179,7 +179,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     refBus = ctx.createGain();
     src.connect(both, 0, 0); refBus.connect(both, 0, 1); both.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
     nodes = [src, refBus, both, proc, mute];
-    echo = createEcho({ rate: ctx.sampleRate, delay: Number(localStorage.getItem(DELAY_KEY)) || 0, weights: savedFilter(), onDelay: function (d) { localStorage.setItem(DELAY_KEY, String(d)); } });
+    echo = createEcho({ rate: ctx.sampleRate, delay: Number(localStorage.getItem(DELAY_KEY)) || 0, weights: savedFilter(), onDelay: function (d) { localStorage.setItem(DELAY_KEY, String(d)); localStorage.removeItem(FILTER_KEY); } }); // 필터는 그 시간에 맞춰 배운 것이라 함께 버린다
     lastFrameAt = Date.now();
     wakeSound();
     report();
