@@ -21,6 +21,7 @@ function createEcho(opts) {
   var ratio = opts.rate / RATE, micIn = decimator(), refIn = decimator();
   var refs = new Float32Array(KEEP), w = new Float32Array(TAPS), delay = opts.delay > 0 ? opts.delay : 0;
   var micPre = 0, refPre = 0, out = 0, leak = LEAK_START, heardEcho = 0, loud = MIN_LOUD, sumLeft = 0, sumEcho = 0, match = 0, matchAt = 0, moved = 0, lost = 0;
+  var still = RATE, hush = 0;                   // still: 내보낸 소리가 멎은 지 얼마나 됐나(표본 수). hush: 그때 들린, 거른 뒤의 방 소음
   var findMic = [], findRef = [], saved = opts.weights, sumRest = 0, sumHeard = 0;
   if (delay && saved && saved.length === TAPS && saved.every(isFinite)) w = Float32Array.from(saved);
 
@@ -95,6 +96,10 @@ function createEcho(opts) {
     for (i = 0; i < n; i++) { v = mic[i]; mic[i] = v - EMPH * micPre; micPre = v; v = ref[i]; ref[i] = v - EMPH * refPre; refPre = v; }
     // 다 배우지 못했으면 시간이 바뀐 것일 수 있어 계속 다시 찾는다. 틀린 시간으로도 소리가 조금은 줄어서 줄어든 양만으로는 모른다
     if (leak >= LEARNED) find(mic, ref); else if (findMic.length) { findMic = []; findRef = []; }
+    // 넘겨받은 floor 는 거르기 전 크기라 거른 소리와 견주면 문턱이 너무 높다. 답이 나오기 전 조용한 틈에 거른 소음을 직접 본다
+    still = rms(ref) > 0.0005 ? 0 : still + n;
+    if (still > RATE) { v = rms(mic); hush = hush ? Math.min(v, hush * 0.7 + v * 0.3) : v; }
+    if (hush) floor = Math.min(floor, Math.max(hush, floor * 0.1)); // 마이크가 막 켜진 거의 0 인 조각에 문턱이 바닥까지 내려가지 않게 한다
     refs.copyWithin(0, n); refs.set(ref, KEEP - n);
     if (!delay) return { pcm: mic, level: 0, loud: 0, voiced: false, echo: rms(ref) };
     var got = filter(mic, 0), left = rms(got.err), echo = rms(got.est), total = rms(mic);
@@ -106,7 +111,7 @@ function createEcho(opts) {
       // 남은 소리가 평소보다 크면 사람 말이 섞인 것이다. 그만큼 조금만 배워서 말소리에 필터가 끌려가지 않게 한다
       v = Math.min(1, heardEcho * leak / (left || 1));
       filter(mic, leak >= LEARNED ? MU : MU * v * v);
-      if (total > floor * 2.5) { // floor 는 거르기 전 크기라 total 보다 크다. 더 높이면 환풍기 소리에 배우지 못한다
+      if (total > floor * 2.5) { // 소음에 묻힌 조각으로는 남는 비율을 내지 않는다
         // 크게 난 소리를 기준으로 남는 비율을 낸다. 말로 본 조각은 비율을 끌어올리지 못하게 눌러 넣는다
         v = Math.min(left, voiced ? limit : left);
         i = leak > SETTLED ? FAST_SPAN : SPAN;
@@ -125,7 +130,7 @@ function createEcho(opts) {
   }
   return {
     feed: feed,
-    begin: function () { refs.fill(0); findMic = []; findRef = []; micPre = 0; refPre = 0; out = 0; heardEcho = 0; }, // 쉬었다가 다시 읽을 때
+    begin: function () { refs.fill(0); findMic = []; findRef = []; micPre = 0; refPre = 0; out = 0; heardEcho = 0; still = RATE; hush = 0; }, // 쉬었다가 다시 읽을 때
     forget: function () { leak = LEAK_START; sumLeft = 0; sumEcho = 0; },     // 제 소리에 속았으면 다시 배운다
     learned: function () { return leak < LEARNED; },
     // 잘 배운 필터만 내준다 (기기에 남겨 두고 다음에 이어 쓴다)
