@@ -35,7 +35,7 @@ const REDIS_WRITE = /^(set\w*|del|unlink|flush(all|db)|expire\w*|persist|rename\
 /** 클라우드 도구에서 다음 낱말을 값으로 받는 옵션 */
 const CLOUD_VALUE_OPTIONS = /^--(profile|region|output|endpoint-url|query|color|ca-bundle|cli-[\w-]+-timeout|project|account|zone|format|configuration|token|scope|cwd|app|config|env)$|^-[atcAPS]$/;
 /** 바꾸는 것처럼 보이지만 조회·접속·내 설정인 것 */
-const CLOUD_HARMLESS = /^(aws (configure|sso|athena start-query-|logs (start|stop)-(query|live-tail)|ssm (start|resume|terminate)-session)|gcloud (config|auth|components|compute start-iap-tunnel))\b/;
+const CLOUD_HARMLESS = /^(aws (configure|sso|logs (start|stop)-(query|live-tail)|ssm (start|resume|terminate)-session)|gcloud (config|auth|components|compute start-iap-tunnel))\b/;
 const CLOUD_SEND = /^aws ((ses|sesv2) send-|sns publish|pinpoint(-\w+)* send-|connect start-outbound)/;
 const PM2_STOPS = /^(delete|del|stop|kill|flush)$/;
 const WEBHOOK_NAME = /webhook|slack|discord|telegram/i;
@@ -355,7 +355,6 @@ export class CommandInspector {
       case "caffeinate":
       case "setsid":
       case "stdbuf":
-      case "xcrun":
       case "ionice":
       case "nice":
         return again(skipOptions(args, /^-[nct]$/));
@@ -363,11 +362,15 @@ export class CommandInspector {
       case "gtimeout":
         return again(skipOptions(args, /^-[ks]$/).slice(1));
       case "arch":
-        return again(args.filter((a, i) => i > 0 || !a.startsWith("-")));
+        return again(skipOptions(args, /^-(arch|[ed])$/));
+      case "xcrun":
+        return again(skipOptions(args, /^--?(sdk|toolchain)$/));
       case "watch":
-        return nested(skipOptions(args, /^-n$/).join(" "));
-      case "trap":
-        return args.length > 1 && !args[0].startsWith("-") ? nested(args[0]) : undefined;
+        return nested(skipOptions(args, /^(-n|--interval)$/).join(" "));
+      case "trap": {
+        const rest = args[0] === "--" ? args.slice(1) : args;
+        return rest.length > 1 && !rest[0].startsWith("-") ? nested(rest[0]) : undefined;
+      }
       case "eval":
         return nested(args.join(" "));
       case "su":
@@ -895,6 +898,12 @@ export class CommandInspector {
     // 버킷 안의 폴더 이름은 시험용인지 가리는 근거가 아니다
     const target = args.map((a) => unmask(a).replace(/^(s3:\/\/[^/]+)\/.*$/, "$1")).join(" ");
     if (looksLikeTest(target) || args.includes("--dry-run") || args.includes("--dryrun") || CLOUD_HARMLESS.test(name)) return;
+    if (/^aws athena start-query-/.test(name)) {
+      // 조회면 통과. 파일이나 변수에 든 쿼리는 볼 수 없으니 묻는다
+      const query = args.slice(args.findIndex((a) => a.startsWith("--query-string"))).slice(0, 2).map((a) => a.replace(/^--query-string=?/, ""));
+      if (query.some((q) => q.includes(UNKNOWN) || /^file:/.test(unmask(q)) || sqlWrite(unmask(q)))) this.risk("live", name);
+      return;
+    }
     if (CLOUD_SEND.test(name)) return this.risk("send", name);
     if (head === "wrangler" && area === "d1") {
       if (args.includes("--remote") && args.some((a) => sqlWrite(unmask(a)))) this.risk("live", name);

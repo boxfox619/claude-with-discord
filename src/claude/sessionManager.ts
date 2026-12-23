@@ -1297,7 +1297,8 @@ export class SessionManager {
           if (live) this.noteTiming(timing, message);
           if (message.type === "result") live?.end();
           if (message.type === "system" && message.subtype === "init") {
-            this.unreadTurns.delete(unread);
+            // 세션을 만들기 전에 멈춘 첫 턴은 읽지 않은 것으로 남긴다
+            if (session || !abortController.signal.aborted) this.unreadTurns.delete(unread);
             // First message: capture session ID
 
             // 서브세션인 경우: 기존 세션 정보 업데이트만
@@ -1527,10 +1528,13 @@ export class SessionManager {
         if (session.model) this.pendingModels.set(threadId, session.model); // 고른 모델은 새 세션에도 쓴다
         const closes = this.closeCounts.get(threadId);
         handOff();
-        await this.sendMessage(
+        const retry = this.sendMessage(
           threadId, channelId, projectPath, ownMessage, thread,
           images, pendingImages, audioTranscriptions, userDiscordMessage, authRetried, keyRetries,
         );
+        const waiting = { threadId, texts: isVoice ? [] : queued.map((m) => this.asText(m)) };
+        this.unreadTurns.add(waiting);
+        await retry.finally(() => { if (!this.unreadTurns.delete(waiting)) queued.length = 0; }); // 봇이 꺼지며 이미 남겨 두었다
         if (this.closeCounts.get(threadId) !== closes) return; // 그 사이 사용자가 닫았다
         const fresh = this.sessions.get(threadId);
         if (!fresh && !isVoice) addUnread(threadId, queued.splice(0).map((m) => this.asText(m)));

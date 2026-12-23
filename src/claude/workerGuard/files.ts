@@ -12,13 +12,21 @@ const GATED = /^\/(Desktop|Documents|Downloads|Pictures|Movies|Music|Library)(\/
 
 const isGated = (path: string) => path.startsWith(`${homedir()}/`) && GATED.test(path.slice(homedir().length));
 
+/** 한 번 시간을 넘기면 잠시 읽지 않는다. 폴더마다 기다리면 멈춤이 쌓인다 */
+const PAUSE_MS = 10_000;
+let pausedUntil = 0;
+
 function run(command: string, args: string[]): string {
+  if (Date.now() < pausedUntil) throw new ReadTimeout();
   try {
     return execFileSync(command, args, {
       encoding: "utf-8", timeout: READ_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: MAX_OUTPUT_BYTES, stdio: ["ignore", "pipe", "ignore"],
     });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ETIMEDOUT") throw new ReadTimeout();
+    if ((err as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+      pausedUntil = Date.now() + PAUSE_MS;
+      throw new ReadTimeout();
+    }
     throw err;
   }
 }
