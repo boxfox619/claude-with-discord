@@ -5,8 +5,8 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
   var note = document.getElementById("cam-note");
   var TALK_KEY = "voiceTalkKey";
   var W = 64, H = 48;           // 움직임은 작게 줄인 화면으로 비교한다
-  var PIXEL_DIFF = 28;          // 한 점이 바뀌었다고 볼 밝기 차이
-  var MOTION_RATIO = 0.02;      // 바뀐 점이 이 비율을 넘으면 움직임
+  var PIXEL_DIFF = 14;          // 한 점이 바뀌었다고 볼 밝기 차이 (어두운 방은 차이가 작다)
+  var MOTION_BLOB = 12;         // 바뀐 점이 이만큼 붙어 있으면 움직임 (흩어진 잡음은 치지 않는다)
   var MOTION_HITS = 2;          // 연달아 이만큼 보여야 움직임으로 친다 (잡음 거르기)
   var CHECK_MS = 400;
   var CALM_MS = 8000;           // 이만큼 조용하면 영상을 끝낸다
@@ -25,6 +25,7 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
   var big = document.createElement("canvas"); // 매번 새로 만들면 사파리 캔버스 메모리가 찬다
   small.width = W; small.height = H;
   var smallCtx = small.getContext("2d", { willReadFrequently: true });
+  smallCtx.imageSmoothingQuality = "high"; // 거칠게 줄이면 어두운 화면의 잡음이 그대로 남는다
 
   function setNote(t) { note.textContent = t; }
   function send(kind, blob) {
@@ -121,16 +122,44 @@ export const AWAY_SCRIPT = String.raw`// 외출 모드: 서버가 외출이라�
       l.addEventListener("release", function () { if (lock === l) lock = null; });
     }).catch(function () { locking = false; });
   }
+  // 조명·TV 처럼 화면 전체가 함께 밝아지거나 어두워진 몫. 잘린 흰색과 새까만 점은 비율을 알 수 없어 뺀다
+  function gainOf(cur, before) {
+    var ratios = [];
+    for (var i = 0; i < cur.length; i++) if (before[i] > 6 && before[i] < 240) ratios.push(cur[i] / before[i]);
+    if (!ratios.length) return 1;
+    ratios.sort(function (a, b) { return a - b; });
+    return ratios[ratios.length >> 1];
+  }
+  // 바뀐 점 가운데 서로 붙어 있는 가장 큰 덩어리의 크기. 밝기 보정 전후 모두 달라야 바뀐 점이다
+  function largestChange(cur, before) {
+    var gain = gainOf(cur, before), changed = new Uint8Array(cur.length), best = 0;
+    for (var i = 0; i < cur.length; i++) {
+      if (Math.abs(cur[i] - before[i]) > PIXEL_DIFF && Math.abs(cur[i] - before[i] * gain) > PIXEL_DIFF) changed[i] = 1;
+    }
+    function take(j, stack) { if (changed[j]) { changed[j] = 0; stack.push(j); } }
+    for (var start = 0; start < cur.length; start++) {
+      if (!changed[start]) continue;
+      var stack = [], size = 0;
+      take(start, stack);
+      while (stack.length) {
+        var at = stack.pop(), x = at % W;
+        size++;
+        if (x > 0) take(at - 1, stack);
+        if (x < W - 1) take(at + 1, stack);
+        if (at >= W) take(at - W, stack);
+        if (at + W < cur.length) take(at + W, stack);
+      }
+      if (size > best) best = size;
+    }
+    return best;
+  }
   function moved() {
     smallCtx.drawImage(video, 0, 0, W, H);
-    var d = smallCtx.getImageData(0, 0, W, H).data, cur = new Uint8Array(W * H), changed = 0;
-    for (var i = 0; i < W * H; i++) {
-      cur[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
-      if (prev && Math.abs(cur[i] - prev[i]) > PIXEL_DIFF) changed++;
-    }
+    var d = smallCtx.getImageData(0, 0, W, H).data, cur = new Uint8Array(W * H);
+    for (var i = 0; i < W * H; i++) cur[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
     var had = prev;
     prev = cur;
-    return had && changed / (W * H) > MOTION_RATIO;
+    return !!had && largestChange(cur, had) >= MOTION_BLOB;
   }
   function check() {
     if (video.readyState < 2) return;
