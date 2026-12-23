@@ -7,13 +7,24 @@ import { CommandInspector } from "./commands.js";
 import { sqlWrite } from "./content.js";
 import { show, type GuardContext, type RiskKind, type Verdict } from "./types.js";
 
-const READ_VERB = /^(get|list|search|read|query|find|describe|fetch|count|check|view|whoami|execute_(query|funnel|graph|statistics|comparison|distribution|retention|path))/i;
-const MCP_RULES: [RegExp, RiskKind, string][] = [
-  [/^(mail_)?(send|reply|publish|tweet|dm)(_|[A-Z]|$)|_(send|reply|publish)$|^post_?(comment|message|tweet)|^PostComment$|^SubmitToolFeedback$|^ShareDocument$/i, "send", "보내기"],
-  [/(delete|destroy|purge|trash|remove(?!_label))/i, "delete", "지우기"],
-  [/(refund|payment|charge|budget|invoice_issue|issue_invoice|transfer|withdraw)/i, "money", "돈 움직이기"],
-  [/(apply_migration|set_env|update_env|update_config|set_config|deploy_edge)/i, "live", "설정 바꾸기"],
-];
+const READ_WORDS = new Set(["get", "list", "search", "read", "query", "find", "describe", "fetch", "count", "check", "view", "whoami", "execute", "retrieve"]);
+const SEND_WORDS = new Set(["send", "reply", "publish", "tweet", "dm", "post", "share", "broadcast"]);
+const DELETE_WORDS = new Set(["delete", "destroy", "purge", "trash", "remove"]);
+const MONEY_WORDS = new Set(["refund", "payment", "charge", "budget", "transfer", "withdraw", "payout"]);
+const LIVE_NAME = /(apply_migration|set_env|update_env|update_config|set_config|deploy_edge)/i;
+const wordsOf = (name: string) => name.replace(/([a-z\d])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z\d]+/).filter(Boolean);
+
+/** 도구 이름에서 무엇을 하는지 읽는다. 앞에 서비스 이름이 붙기도 해서(slack_send_message) 처음 나오는 동사로 정한다 */
+function mcpRisk(name: string): [RiskKind, string] | null {
+  const words = wordsOf(name);
+  const first = words.find((w) => READ_WORDS.has(w) || SEND_WORDS.has(w) || DELETE_WORDS.has(w));
+  if (first && READ_WORDS.has(first)) return null;
+  const has = (...all: string[]) => all.every((w) => words.includes(w));
+  if (words.some((w) => MONEY_WORDS.has(w)) || has("issue", "invoice")) return ["money", "돈 움직이기"];
+  if (first && DELETE_WORDS.has(first)) return has("remove", "label") ? null : ["delete", "지우기"];
+  if (first || has("schedule", "message") || has("create", "comment") || has("submit", "feedback") || /^create(project|initiative)update$/i.test(name)) return ["send", "보내기"];
+  return LIVE_NAME.test(name) ? ["live", "설정 바꾸기"] : null;
+}
 /** 우리 봇 안에서만 오가거나 도구 회사로 가는 것 */
 const INTERNAL_SERVERS = new Set(["subsession", "voice", "figma"]);
 
@@ -25,9 +36,11 @@ export function classifyTool(toolName: string, input: Record<string, unknown>, c
   const sql = [input.sql, input.query].find((v): v is string => typeof v === "string");
   const write = sql && /sql|postgres|mysql|supabase|database/i.test(toolName) ? sqlWrite(sql) : null;
   if (write) return { action: "approve", risks: [{ kind: "live", what: `DB 쓰기: ${show(write, 120)}` }], evidence: "" };
-  if (READ_VERB.test(name)) return { action: "allow" };
-  const rule = MCP_RULES.find(([pattern]) => pattern.test(name));
-  return rule ? { action: "approve", risks: [{ kind: rule[1], what: `${server} ${name} (${rule[2]})` }], evidence: "" } : { action: "allow" };
+  const rule = mcpRisk(name);
+  if (!rule) return { action: "allow" };
+  // 초안 번호만 받아 보내는 도구는 무엇을 보내는지 여기서 볼 수 없다
+  const blind = rule[0] === "send" && JSON.stringify(input).length < 120 ? ". 내용은 작업이 스레드에 적은 글을 확인하세요" : "";
+  return { action: "approve", risks: [{ kind: rule[0], what: `${server} ${name} (${rule[1]}${blind})` }], evidence: "" };
 }
 
 function verdictOf(inspector: CommandInspector): Verdict {

@@ -14,6 +14,9 @@ const BUILD_OUTPUT = new Set([
 const THROWAWAY_FILE = /\.(log|pyc|tmp|pid|lock|tsbuildinfo|swp)$/;
 const GIT_TIMEOUT_MS = 2_000;
 const MAX_GLOB_MATCHES = 200;
+const MAX_BRACE_MATCHES = 200;
+/** 봇이 멈추지 않게 git 으로 하나씩 확인하는 개수를 묶는다 */
+const MAX_CHECKED_MATCHES = 40;
 
 function git(dir: string, args: string[]): string | null {
   try {
@@ -89,10 +92,19 @@ function globToRegExp(pattern: string): RegExp {
   }
 }
 
-function expandBraces(path: string): string[] {
-  const match = path.match(/^(.*?)\{([^{}]*,[^{}]*)\}(.*)$/s);
-  if (!match) return [path];
-  return match[2].split(",").flatMap((item) => expandBraces(`${match[1]}${item}${match[3]}`));
+const BRACES = /^(.*?)\{([^{}]*,[^{}]*)\}(.*)$/s;
+
+/** 펼친 것이 너무 많으면 null */
+function expandBraces(path: string): string[] | null {
+  let paths = [path];
+  while (paths.some((one) => BRACES.test(one))) {
+    paths = paths.flatMap((one) => {
+      const m = one.match(BRACES);
+      return m ? m[2].split(",").map((item) => `${m[1]}${item}${m[3]}`) : [one];
+    });
+    if (paths.length > MAX_BRACE_MATCHES) return null;
+  }
+  return paths;
 }
 
 /** 맞는 파일이 없으면 빈 목록, 너무 많으면 null */
@@ -131,7 +143,9 @@ function judgeExisting(path: string, ctx: GuardContext): PathVerdict {
  */
 export function judgePath(target: string, cwd: string | null, remote: boolean, ctx: GuardContext): PathVerdict {
   const home = ctx.home ?? process.env.HOME ?? "/";
-  const verdicts = expandBraces(target).map((one): PathVerdict => {
+  const targets = expandBraces(target);
+  if (targets === null) return "unknown";
+  const verdicts = targets.map((one): PathVerdict => {
     const path = one === "~" || one.startsWith("~/") ? `${remote ? "/~" : home}${one.slice(1)}` : one;
     if (!path) return "safe";
     const absolute = path.startsWith("/");
@@ -149,7 +163,9 @@ export function judgePath(target: string, cwd: string | null, remote: boolean, c
     if (!/[*?[]/.test(clean)) return judgeExisting(clean, ctx);
     const matches = expandGlob(clean);
     if (matches === null) return safeByName(realParent(clean), ctx) ? "safe" : "risky";
-    return matches.every((match) => judgeExisting(match, ctx) === "safe") ? "safe" : "risky";
+    const checked = matches.filter((match) => !safeByName(realParent(match), ctx));
+    if (checked.length > MAX_CHECKED_MATCHES) return "risky";
+    return checked.every((match) => judgeExisting(match, ctx) === "safe") ? "safe" : "risky";
   });
   return verdicts.includes("risky") ? "risky" : verdicts.includes("unknown") ? "unknown" : "safe";
 }

@@ -33,6 +33,7 @@ const { ChannelType } = await import("discord.js");
 const { SessionManager } = await import("../src/claude/sessionManager.js");
 const { VoiceManager } = await import("../src/voice/voiceManager.js");
 const { BoardSound } = await import("../src/voice/boardSound.js");
+const { keyMark } = await import("../src/voice/approvals.js");
 const { readWorkBoard } = await import("../src/voice/workBoard.js");
 const { loadApiKeys, startApiKeyMonitor, stopApiKeyMonitor } = await import("../src/services/claudeAuth.js");
 loadApiKeys();
@@ -79,7 +80,7 @@ const until = async (done: () => boolean, seconds: number) => {
   while (!done() && Date.now() < end) await new Promise((r) => setTimeout(r, 200));
   return done();
 };
-const approvals = () => (existsSync(join(work, "data/worker-approvals.json")) ? JSON.parse(readFileSync(join(work, "data/worker-approvals.json"), "utf-8")) as { id: string; status: string }[] : []);
+const approvals = () => (existsSync(join(work, "data/worker-approvals.json")) ? JSON.parse(readFileSync(join(work, "data/worker-approvals.json"), "utf-8")) as { id: string; key: string; status: string }[] : []);
 const task = (id: number) => manager.getTask(id)!;
 const texts = (threadId?: string) => (channels.get(threadId ?? "") as ReturnType<typeof fakeThread>).sent.map((s) => s.content).join("\n");
 const reported = (id: number) => `${texts(task(id).threadId)}\n${task(id).lastReply ?? ""}`;
@@ -105,7 +106,9 @@ async function mainTask() {
   check("작업 중에 보낸 메시지를 같은 턴에 읽음", texts(task(id).threadId).includes("메시지 1개를 전했습니다") && (task(id).lastReply ?? "").includes("파란우산"), reported(id).slice(-500));
   check("승인 글에 버튼이 있음", (channels.get(task(id).threadId!) as ReturnType<typeof fakeThread>).sent.some((s) => s.content.includes("승인이 필요합니다") && s.components.length === 1));
   const [first] = approvals();
-  check("두 번 누르면 한 번만 처리됨", Boolean(sessions.workerGuard!.decide(first.id, true)) && sessions.workerGuard!.decide(first.id, true) === null);
+  const press = (a: { id: string; key: string }) => sessions.workerGuard!.decide(a.id, true, keyMark(a));
+  check("기록이 바뀐 승인 요청은 버튼이 듣지 않음", sessions.workerGuard!.decide(first.id, true, "0".repeat(16)) === null);
+  check("두 번 누르면 한 번만 처리됨", Boolean(press(first)) && press(first) === null);
   check("승인하면 끝난 작업이 깨어나 실행함", await until(() => !existsSync(precious), 90), reported(id).slice(-600));
   await until(() => task(id).status === "done", 60);
   check("승인은 한 번 쓰면 끝", approvals()[0].status === "used" && task(id).status === "done");
@@ -126,6 +129,16 @@ async function stopAndResume() {
   check("앞 대화와 읽지 못한 메시지를 기억함", /고래상어/.test(task(id).lastReply ?? "") && /노랑나비/.test(task(id).lastReply ?? ""), task(id).lastReply);
 }
 
+/** 첫 턴이 세션을 만들기도 전에 멈춰도 처음 지시를 잃지 않는다 */
+async function stopAtStart() {
+  await manager.dispatchTask("바로 중단", "도구는 쓰지 말고 '두루미' 라고만 답해.");
+  const id = 3;
+  await until(() => sessions.isBusy(task(id).threadId ?? ""), 20);
+  check("시작하자마자 멈춤", !sessions.getSession(task(id).threadId!) && (await manager.stopTask(id)).includes("멈췄습니다"));
+  await manager.sendToTask(id, "맡긴 일을 이제 해. 답 끝에 '왜가리' 도 붙여.");
+  check("시작 전에 멈춘 작업도 이어받음", (await until(() => task(id).status === "done", 90)) && /두루미/.test(task(id).lastReply ?? "") && /왜가리/.test(task(id).lastReply ?? ""), reported(id).slice(-400));
+}
+
 async function plainThread() {
   const thread = fakeThread("일반");
   sessions.sendMessage(thread.id, CHANNEL, work, "AskUserQuestion 도구로 '색을 골라 주세요' (빨강/파랑) 라고 물어본 뒤, 고른 색을 한 단어로 답하라.", thread as never).catch(() => {});
@@ -139,7 +152,7 @@ async function plainThread() {
 }
 
 try {
-  await Promise.all([mainTask(), new Promise((r) => setTimeout(r, 1500)).then(stopAndResume), plainThread()]);
+  await Promise.all([mainTask(), new Promise((r) => setTimeout(r, 1500)).then(stopAndResume), new Promise((r) => setTimeout(r, 3000)).then(stopAtStart), plainThread()]);
 } finally {
   stopApiKeyMonitor();
   sessions.destroy();

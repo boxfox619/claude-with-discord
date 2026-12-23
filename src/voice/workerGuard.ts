@@ -8,9 +8,9 @@ import { getConfig } from "../config.js";
 import type { SessionManager } from "../claude/sessionManager.js";
 import { classifyTool, missedRemoval } from "../claude/workerGuard/classify.js";
 import type { ToolCall, WorkerGuard } from "../claude/workerGuard/port.js";
-import { RISK_LABEL, type GuardContext, type Verdict } from "../claude/workerGuard/types.js";
+import { redact, RISK_LABEL, type GuardContext, type Verdict } from "../claude/workerGuard/types.js";
 import { generateAudio } from "../utils/audioGenerator.js";
-import { actionInput, fingerprint, type Approval, type ApprovalStore } from "./approvals.js";
+import { actionInput, fingerprint, keyMark, type Approval, type ApprovalStore } from "./approvals.js";
 import type { BoardSound } from "./boardSound.js";
 import type { HomeCam } from "./homeCam.js";
 import type { NightMode } from "./nightMode.js";
@@ -23,11 +23,11 @@ const HOURLY_MS = 3600_000;
 const HOURLY_REMINDERS = 6; // 이만큼 매시간 알린 뒤에는 6시간마다
 const SLOW_MS = 6 * 3600_000;
 const PENDING_KEEP_MS = 7 * 24 * 3600_000;
-const REDELIVER_AFTER_MS = 60_000; // 재시작 뒤 자동으로 이어가는 작업이 먼저 뜨게 둔다
 const SOUND_GAP_MS = 60_000;
 const MAX_REMEMBERED_CALLS = 2_000;
-const INLINE_ACTION_CHARS = 1_100;
+const MAX_MESSAGE_CHARS = 1_900; // 결정한 뒤 결과 한 줄을 덧붙일 자리를 남긴다
 const MAX_RISK_LINES = 6;
+const MAX_RISK_CHARS = 220;
 
 export interface GuardDeps {
   client: Client;
@@ -76,7 +76,11 @@ export class VoiceWorkerGuard implements WorkerGuard {
   start(): void {
     setWaitingSource(() => this.waiting());
     setInterval(() => this.watch().catch((err) => console.error("[guard] watch failed:", err)), WATCH_MS).unref();
-    setTimeout(() => this.redeliver(), REDELIVER_AFTER_MS).unref();
+    // 승인을 듣고도 실행하지 않고 끝낸 작업에는 다시 묻지 않는다
+    for (const approval of this.deps.approvals.pending().filter((a) => a.reasked)) {
+      const status = this.deps.tasks.get(approval.taskId)?.status;
+      if (status === "done" || status === "stopped" || !status) this.deps.approvals.update(approval.id, { status: "expired" });
+    }
   }
 
   // ───────────── 판정 ─────────────
@@ -147,6 +151,7 @@ export class VoiceWorkerGuard implements WorkerGuard {
       toolName: call.toolName,
       input: call.input,
       cwd: call.cwd,
+      evidence: verdict.evidence,
       risks: verdict.risks,
     });
     console.log(`[guard] task #${task.id} needs approval ${approval.id}: ${verdict.risks.map((r) => r.kind).join(",")}`);
@@ -186,11 +191,21 @@ export class VoiceWorkerGuard implements WorkerGuard {
     if (task) this.deps.settle(task.id);
   }
 
+  sessionClosed(threadId: string): void {
+    const task = this.deps.tasks.findByThread(threadId);
+    if (task) this.expireTask(task.id);
+  }
+
+  userSpoke(threadId: string): void {
+    const task = this.taskOf(threadId);
+    if (task) this.deps.approvals.forgetDenied(task.id);
+  }
+
   // ───────────── 결정 ─────────────
 
-  decide(id: string, allow: boolean): string | null {
+  decide(id: string, allow: boolean, mark: string): string | null {
     const approval = this.deps.approvals.get(id);
-    if (approval?.status !== "pending") return null;
+    if (approval?.status !== "pending" || keyMark(approval) !== mark) return null;
     const task = this.deps.tasks.get(approval.taskId);
     this.deps.approvals.update(id, { status: allow ? "approved" : "denied", decidedAt: Date.now() });
     console.log(`[guard] approval ${id} ${allow ? "approved" : "denied"}`);
@@ -203,7 +218,7 @@ export class VoiceWorkerGuard implements WorkerGuard {
   }
 
   private isWorking(approval: Approval): boolean {
-    return [approval.askerThreadId, approval.taskThreadId].some((id) => this.deps.sessions.getSession(id)?.isProcessing);
+    return [approval.askerThreadId, approval.taskThreadId].some((id) => this.deps.sessions.isBusy(id));
   }
 
   private deliverApproval(approval: Approval, task: VoiceTask): void {
@@ -218,7 +233,7 @@ export class VoiceWorkerGuard implements WorkerGuard {
   rejectTask(taskId: number): number {
     const waiting = this.deps.approvals.pending(taskId);
     waiting.forEach((a) => {
-      this.decide(a.id, false);
+      this.decide(a.id, false, keyMark(a));
       void this.closeMessage(a, "🚫 음성으로 거절했습니다.");
     });
     return waiting.length;
@@ -232,15 +247,6 @@ export class VoiceWorkerGuard implements WorkerGuard {
       void this.closeMessage(a, "작업을 멈춰 이 승인 요청은 닫았습니다.");
     });
     approvals.unused().filter((a) => a.taskId === taskId).forEach((a) => approvals.update(a.id, { status: "expired" }));
-  }
-
-  /** 승인했는데 봇이 다시 시작돼 워커가 듣지 못했을 수 있다. 한 번만 다시 전한다 */
-  private redeliver(): void {
-    for (const approval of this.deps.approvals.unused().filter((a) => !a.redelivered)) {
-      const task = this.deps.tasks.get(approval.taskId);
-      this.deps.approvals.update(approval.id, { redelivered: true });
-      if (task && task.status !== "stopped") this.deliverApproval(approval, task);
-    }
   }
 
   // ───────────── 알림 ─────────────
@@ -278,21 +284,36 @@ export class VoiceWorkerGuard implements WorkerGuard {
 
   private approvalMessage(approval: Approval) {
     const { content, allowedMentions } = this.mention;
-    const action = approval.toolName === "Bash" ? String(approval.input.command ?? "") : JSON.stringify(approval.input, null, 2);
-    const inline = action.length <= INLINE_ACTION_CHARS && !action.includes("```");
-    const risks = approval.risks.slice(0, MAX_RISK_LINES).map((r) => `- **${RISK_LABEL[r.kind]}**: ${r.what.replaceAll("`", "'")}`.slice(0, 220));
-    const more = approval.risks.length > MAX_RISK_LINES ? [`- 그 밖에 ${approval.risks.length - MAX_RISK_LINES}건`] : [];
-    const head = `${content}**승인이 필요합니다** (작업은 기다리지 않고 나머지를 계속합니다)`;
-    const body = inline ? `\`\`\`\n${action}\n\`\`\`` : "실행하려는 전체 내용은 첨부 파일에 있습니다.";
+    const action = redact(approval.toolName === "Bash" ? String(approval.input.command ?? "") : JSON.stringify(approval.input, null, 2));
+    const evidence = redact(approval.evidence);
+    const riskLines = approval.risks.map((r) => `**${RISK_LABEL[r.kind]}**: ${r.what.replaceAll("`", "'")}`);
+    const shown = riskLines.slice(0, MAX_RISK_LINES).map((line) => `- ${line}`.slice(0, MAX_RISK_CHARS));
+    const more = riskLines.length > MAX_RISK_LINES ? [`- 그 밖에 ${riskLines.length - MAX_RISK_LINES}건`] : [];
+    const again = approval.reasked ? "앞서 승인하셨지만 실행 전에 봇이 다시 시작돼 한 번 더 여쭙니다" : "작업은 기다리지 않고 나머지를 계속합니다";
+    const head = `${content}**승인이 필요합니다** (${again})`;
+    const top = [head, ...shown, ...more, `-# ${approval.toolName} · ${approval.cwd.slice(0, 150)}`];
+    const whole = [...top, `\`\`\`\n${action}\n\`\`\``].join("\n");
+    const riskCut = more.length > 0 || riskLines.some((line) => line.length + 2 > MAX_RISK_CHARS);
+    const inline = whole.length <= MAX_MESSAGE_CHARS && !action.includes("```");
+    // 글에 다 담지 못한 것은 잘라 내지 않고 파일로 붙인다
+    const files = [
+      ...(inline ? [] : [{ name: "action.txt", text: action }]),
+      ...(evidence ? [{ name: "files-it-reads.txt", text: evidence }] : []),
+      ...(riskCut ? [{ name: "risks.txt", text: riskLines.join("\n") }] : []),
+    ].map(({ name, text }) => new AttachmentBuilder(Buffer.from(text, "utf-8"), { name }));
+    const notes = [
+      ...(inline ? [] : ["실행하려는 전체 내용은 첨부 파일에 있습니다."]),
+      ...(evidence ? ["-# 이 명령이 읽는 파일의 내용도 첨부했습니다."] : []),
+    ];
     const button = (allow: boolean) => new ButtonBuilder()
-      .setCustomId(`guard:${allow ? "allow" : "deny"}:${approval.id}`)
+      .setCustomId(`guard:${allow ? "allow" : "deny"}:${approval.id}:${keyMark(approval)}`)
       .setLabel(allow ? "승인" : "거절")
       .setStyle(allow ? ButtonStyle.Success : ButtonStyle.Danger);
     return {
-      content: [head, ...risks, ...more, `-# ${approval.toolName} · ${approval.cwd.slice(0, 150)}`, body].join("\n").slice(0, 1_950),
+      content: [inline ? whole : top.join("\n"), ...notes].join("\n").slice(0, 2_000),
       allowedMentions,
       components: [new ActionRowBuilder<MessageActionRowComponentBuilder>().addComponents(button(true), button(false))],
-      ...(inline ? {} : { files: [new AttachmentBuilder(Buffer.from(action, "utf-8"), { name: "action.txt" })] }),
+      ...(files.length > 0 ? { files } : {}),
     };
   }
 

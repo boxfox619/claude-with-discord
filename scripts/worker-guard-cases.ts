@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { execFileSync } from "child_process";
 import { homedir } from "os";
 import { join } from "path";
+import { ApprovalStore, fingerprint } from "../src/voice/approvals.js";
 import { classifyBash, classifyTool } from "../src/claude/workerGuard/classify.js";
 import type { GuardContext } from "../src/claude/workerGuard/types.js";
 
@@ -20,6 +21,9 @@ writeFileSync(join(repo, "old.sh"), "rm -rf ~/Documents");
 const startedAt = Date.now() + 50;
 await new Promise((r) => setTimeout(r, 120));
 writeFileSync(join(repo, "mine.sh"), "rm -rf ~/Documents");
+writeFileSync(join(repo, "Makefile"), "wipe:\n\trm -rf ~/Documents\n");
+writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { wipe: "rm -rf ~/Documents", build: "tsc" } }));
+writeFileSync(join(repo, "wipe.py"), `from shutil import rmtree\nrmtree('${homedir()}/Documents')\n`);
 const ctx: GuardContext = { cwd: repo, startedAt };
 
 type Want = "allow" | "rewrite" | "delete" | "send" | "money" | "live";
@@ -80,6 +84,53 @@ const CASES: [Want, string][] = [
   ["allow", "sqlite3 /tmp/a.db 'delete from x'"],
   ["live", "ssh bake-server 'sudo systemctl restart nginx'"],
   ["live", "gh secret set TOKEN"],
+  // 리뷰에서 나온 것: 놓치던 것
+  ["delete", "make wipe"],
+  ["delete", "npm run wipe"],
+  ["allow", "npm run build"],
+  ["delete", "python3 wipe.py"],
+  ["delete", "truncate -s 0 old.txt"],
+  ["delete", "git push origin :main"],
+  ["delete", "git push --delete origin main"],
+  ["delete", "git push --mirror origin"],
+  ["allow", "git push --force origin feat/main"],
+  ["allow", "git push origin main:refs/heads/x"],
+  ["delete", "ssh studio 'git -C ~/x worktree remove --force /srv/y'"],
+  ["delete", "aws --profile main s3 rm s3://bucket/dev/a --recursive"],
+  ["delete", "aws --region us-east-1 ec2 terminate-instances --instance-ids i-1"],
+  ["send", "aws ses send-email --to a@b.c"],
+  ["live", "aws ssm send-command --instance-ids i-1"],
+  ["allow", "aws logs start-query --log-group-name x"],
+  ["allow", "aws configure set region x"],
+  ["allow", "aws --profile main s3 ls s3://bucket"],
+  ["live", "heroku config:set A=b"],
+  ["delete", "firebase firestore:delete users"],
+  ["live", "npx wrangler d1 execute main --remote --command 'update a set b=1'"],
+  ["allow", "gcloud config set project x"],
+  ["live", "npx prisma migrate deploy"],
+  ["allow", "DATABASE_URL=postgres://u:p@localhost:5432/x npx prisma migrate deploy"],
+  ["live", "npx supabase db push"],
+  ["live", "ssh bake-server 'pm2 stop api'"],
+  ["live", "pm2 kill"],
+  ["allow", "ssh bake-server 'pm2 reload api'"],
+  ["live", "ssh bake-server 'docker compose down'"],
+  ["allow", "docker compose down"],
+  ["live", "scp .env bake-server:/srv/app/.env"],
+  ["allow", "scp .env macstudio:~/x-test/"],
+  ["allow", "scp dist.zip bake-server:/tmp/"],
+  ["send", "echo hi | mail a@b.com"],
+  ["send", "curl -X POST \"$SLACK_WEBHOOK_URL\" -d @body.json"],
+  ["live", "mysql -u test -h prod.db -e 'update a set b=1'"],
+  ["live", "mysql -u dev -pdev -e 'delete from a'"],
+  ["allow", "mysql -h localhost -e 'update a set b=1'"],
+  ["allow", "psql $DEV_DATABASE_URL -c 'delete from a'"],
+  ["live", "psql $DATABASE_URL -c 'delete from a'"],
+  ["allow", "redis-cli flushall"],
+  ["live", "echo FLUSHALL | redis-cli -h cache.prod"],
+  ["live", "claude --dangerously-skip-permissions -p 'x'"],
+  ["allow", "kubectl rollout status deploy/x"],
+  ["rewrite", "cat list.txt | xargs -I{} sh -c 'rm -rf {}'"],
+  ["allow", "ls | xargs -I{} sh -c 'echo {}'"],
   ["allow", "npm run build && npx tsc --noEmit && pm2 reload claude-discord && pm2 logs x --lines 5 --nostream"],
 ];
 
@@ -98,6 +149,26 @@ const TOOLS: [Want, string][] = [
   ["allow", "Write"], ["allow", "Agent"], ["allow", "SendMessage"],
 ];
 for (const [want, tool] of TOOLS) check(want, tool, classifyTool(tool, { query: "select 1" }, ctx));
+
+// 작업이 승인 기록 파일을 고쳐도 스스로 승인할 수 없다
+const expect = (name: string, ok: boolean) => {
+  if (ok) return;
+  bad++;
+  console.log(`✗ ${name}`);
+};
+const file = join(root, "approvals.json");
+const store = new ApprovalStore(file);
+const act = { toolName: "Bash", input: { command: "rm -rf ~/x" }, cwd: repo, evidence: "" };
+const asked = (extra: object = {}) => store.add({ ...act, ...extra, key: fingerprint(act.toolName, act.input, act.cwd, ""), askerThreadId: "1", taskThreadId: "1", taskId: 1, title: "t", risks: [] });
+const approved = asked();
+store.update(approved.id, { status: "approved", decidedAt: Date.now(), messageId: "9" });
+const forged = asked({ input: { command: "echo 안전" } });
+const waiting = asked();
+store.update(waiting.id, { messageId: "8" });
+const reloaded = new ApprovalStore(file);
+expect("파일에 적힌 승인은 다시 묻는다", reloaded.get(approved.id)?.status === "pending" && !reloaded.get(approved.id)?.messageId);
+expect("내용과 지문이 다르면 버린다", reloaded.get(forged.id)?.status === "expired");
+expect("기다리던 요청은 그대로 둔다", reloaded.get(waiting.id)?.messageId === "8");
 rmSync(root, { recursive: true, force: true });
-console.log(bad ? `${bad}개 틀림` : `${CASES.length + TOOLS.length}개 모두 맞음`);
+console.log(bad ? `${bad}개 틀림` : `${CASES.length + TOOLS.length + 3}개 모두 맞음`);
 process.exit(bad ? 1 : 0);

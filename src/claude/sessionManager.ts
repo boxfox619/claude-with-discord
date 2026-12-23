@@ -28,7 +28,7 @@ import { createEndSessionButton } from "../discord/components/endSessionButton.j
 import { getMessageStore, type StoredThreadSession } from "../db/messageStore.js";
 import { claimAutoResume, RESTART_CONTINUE_PROMPT, RESUMING_NOTICE, RESUME_STAGGER_MS, VOICE_READY_WAIT_MS, sleep } from "./autoResume.js";
 import { LiveTurn, toUserMessage } from "./liveTurn.js";
-import { saveUnread, takeAllUnread } from "./unreadMessages.js";
+import { addUnread, takeUnread } from "./unreadMessages.js";
 import type { WorkerGuard } from "./workerGuard/port.js";
 import { createModeSelect, getModeDescription } from "../discord/components/modeButtons.js";
 import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } from "../discord/components/permissionButtons.js";
@@ -123,6 +123,7 @@ export class SessionManager {
   private guard: WorkerGuard | null = null;
   private readonly permissionQueue = new Map<string, Promise<unknown>>(); // threadId -> 앞 승인 창이 끝나면 풀린다
   private readonly startingTurns = new Map<string, AbortController>(); // 아직 세션이 없는 첫 턴
+  private readonly closedTurns = new WeakSet<AbortSignal>(); // 사용자가 닫은 세션의 턴. 못 읽은 글을 남기지 않는다
 
   private resolveVoiceReady: () => void = () => {};
   /** 음성 비서가 자기 스레드를 등록하면 풀린다 (재개 때 음성 스레드를 가려내려고 기다린다) */
@@ -317,19 +318,18 @@ export class SessionManager {
       console.error("[SessionManager] Failed to list interrupted sessions:", err);
       return;
     }
-    const unread = takeAllUnread();
     if (getConfig().voice?.enabled) await Promise.race([this.voiceReady, sleep(VOICE_READY_WAIT_MS)]);
     let resumed = 0;
     for (const threadId of threadIds) {
       const hasRoom = this.sessions.size + resumed < this.config.max_concurrent_sessions;
-      if (await this.resumeInterruptedSession(threadId, (resumed + 1) * RESUME_STAGGER_MS, hasRoom, unread[threadId])) resumed++;
+      if (await this.resumeInterruptedSession(threadId, (resumed + 1) * RESUME_STAGGER_MS, hasRoom)) resumed++;
     }
     if (threadIds.length > 0) {
       console.log(`[SessionManager] Interrupted sessions: ${threadIds.length}, auto-resumed: ${resumed}`);
     }
   }
 
-  private async resumeInterruptedSession(threadId: string, delayMs: number, hasRoom: boolean, unread: string[] = []): Promise<boolean> {
+  private async resumeInterruptedSession(threadId: string, delayMs: number, hasRoom: boolean): Promise<boolean> {
     const stored = getMessageStore().getThreadSession(threadId);
     const channel = await this.client!.channels.fetch(threadId).catch(() => null);
     const thread = channel && "send" in channel ? (channel as ThreadChannel) : null;
@@ -348,10 +348,7 @@ export class SessionManager {
         return;
       }
       thread.send(RESUMING_NOTICE).catch(() => {});
-      const prompt = unread.length > 0
-        ? `${RESTART_CONTINUE_PROMPT}\n\n[Messages the user sent before the restart that you have not read yet]\n${unread.join("\n\n")}`
-        : RESTART_CONTINUE_PROMPT;
-      this.sendMessage(threadId, stored.channelId, stored.projectPath, prompt, thread)
+      this.sendMessage(threadId, stored.channelId, stored.projectPath, RESTART_CONTINUE_PROMPT, thread)
         .catch((err) => console.error(`[SessionManager] Auto-resume failed for ${threadId}:`, err))
         .finally(() => {
           // 이어가지 못하고 끝났으면(로그인 필요 등) 작업 중 표시가 남지 않게 한다
@@ -360,6 +357,24 @@ export class SessionManager {
         });
     }, delayMs);
     return true;
+  }
+
+  /** 턴이 돌고 있거나 첫 턴이 시작되는 중인지 */
+  isBusy(threadId: string): boolean {
+    return Boolean(this.sessions.get(threadId)?.isProcessing) || this.startingTurns.has(threadId);
+  }
+
+  /** 사용자가 세션을 닫았다. 기록과 함께 남은 글·승인 요청도 버린다 */
+  private closeSession(threadId: string): void {
+    for (const turn of [this.sessions.get(threadId)?.abortController, this.startingTurns.get(threadId)]) {
+      if (!turn) continue;
+      this.closedTurns.add(turn.signal);
+      turn.abort();
+    }
+    this.sessions.delete(threadId);
+    this.forgetSession(threadId);
+    takeUnread(threadId);
+    this.guard?.sessionClosed(threadId);
   }
 
   getSession(threadId: string): SessionInfo | undefined {
@@ -395,9 +410,7 @@ export class SessionManager {
     let closedCount = 0;
     for (const session of sessionsToClose) {
       try {
-        session.abortController.abort();
-        this.sessions.delete(session.threadId);
-        this.forgetSession(session.threadId);
+        this.closeSession(session.threadId);
 
         // Try to archive the thread
         if (this.client) {
@@ -686,33 +699,44 @@ export class SessionManager {
     };
   }
 
+  /** 나중에 글로 전할 수 있게 메시지 하나를 글로 바꾼다 */
+  private asText(m: Pick<QueuedMessage, "userMessage" | "images" | "pendingImages" | "audioTranscriptions">): string {
+    const pictures = Math.max(m.images.length, m.pendingImages.length);
+    return [
+      m.userMessage,
+      ...(m.audioTranscriptions ?? []).map((a) => `[음성 메모]\n${a.text}`),
+      ...(pictures > 0 ? [`(이미지 ${pictures}개를 함께 보냈지만 전하지 못했다. 필요하면 다시 보내 달라고 하라.)`] : []),
+    ].filter(Boolean).join("\n");
+  }
+
   /** 대기열 앞쪽의 글 메시지를 꺼낸다. 이미지가 붙은 것부터는 턴이 끝난 뒤 순서대로 처리한다 */
   private takeQueuedText(threadId: string, thread: ThreadChannel): string {
     const session = this.sessions.get(threadId);
     if (!session || this.isVoiceThread(threadId)) return "";
-    const isText = (m: QueuedMessage) => m.images.length === 0 && m.pendingImages.length === 0 && (m.audioTranscriptions?.length ?? 0) === 0;
+    const isText = (m: QueuedMessage) => m.images.length === 0 && m.pendingImages.length === 0;
     const firstOther = session.messageQueue.findIndex((m) => !isText(m));
     const taken = session.messageQueue.splice(0, firstOther === -1 ? session.messageQueue.length : firstOther);
-    if (taken.length === 0) return "";
+    const texts = [...takeUnread(threadId), ...taken.map((m) => this.asText(m))];
+    if (texts.length === 0) return "";
     taken.forEach((m) => {
       this.setReaction(m.userDiscordMessage, "✅");
-      this.emitMessage(threadId, "user", m.userMessage);
+      this.emitMessage(threadId, "user", this.asText(m));
     });
     session.lastActivityAt = Date.now();
-    thread.send(`-# 작업 중인 Claude 에게 메시지 ${taken.length}개를 전했습니다.`).catch(() => {});
-    return taken.map((m) => m.userMessage).join("\n\n");
+    thread.send(`-# 작업 중인 Claude 에게 메시지 ${texts.length}개를 전했습니다.`).catch(() => {});
+    return texts.join("\n\n");
   }
 
   /**
    * 하던 턴만 멈춘다. 대화 기록은 남아 다음 메시지로 이어 갈 수 있다.
-   * 읽지 못한 메시지를 돌려준다. 완전히 멈췄는지는 stopped 로 알린다.
+   * 읽지 못한 메시지는 다음 턴에 전하도록 남긴다. 완전히 멈췄는지는 stopped 로 알린다.
    */
-  async abortTurn(threadId: string): Promise<{ stopped: boolean; unread: string[] }> {
+  async abortTurn(threadId: string): Promise<{ stopped: boolean }> {
     const starting = this.startingTurns.get(threadId);
     starting?.abort();
     const session = this.sessions.get(threadId);
     if (session) {
-      const unread = session.messageQueue.splice(0).map((m) => m.userMessage).filter(Boolean);
+      addUnread(threadId, session.messageQueue.splice(0).map((m) => this.asText(m)));
       const pending = session.pendingPermission;
       session.pendingPermission = undefined;
       pending?.resolve({ behavior: "deny", message: "The user stopped this task", interrupt: true });
@@ -723,9 +747,11 @@ export class SessionManager {
       this.sessions.delete(threadId);
       this.markSessionIdle(session);
       const stopped = await this.waitFor(() => !session.isProcessing, ABORT_WAIT_MS);
-      return { stopped, unread };
+      return { stopped };
     }
-    return { stopped: await this.waitFor(() => !starting || this.startingTurns.get(threadId) !== starting, ABORT_WAIT_MS), unread: [] };
+    // 재시작 뒤 이어가려고 차례를 기다리던 작업이면 그 차례를 취소한다
+    getMessageStore().setThreadSessionProcessing(threadId, false);
+    return { stopped: await this.waitFor(() => !starting || this.startingTurns.get(threadId) !== starting, ABORT_WAIT_MS) };
   }
 
   private async waitFor(done: () => boolean, timeoutMs: number): Promise<boolean> {
@@ -959,14 +985,24 @@ export class SessionManager {
     keyRetries = 0,
   ): Promise<void> {
     if (this.isShuttingDown) return;
+    const isVoice = this.isVoiceThread(threadId);
+    const isRetry = authRetried || keyRetries > 0;
     let session = this.sessions.get(threadId) ?? this.restoreSession(threadId, projectPath);
+    if (userDiscordMessage && !isRetry) this.guard?.userSpoke(threadId);
 
     // 첫 턴이 아직 세션을 만드는 중이면 기다렸다가 그 대기열에 넣는다 (바로 보내면 세션이 둘로 갈라진다)
-    const opening = session || authRetried || keyRetries > 0 ? undefined : this.startingTurns.get(threadId);
-    if (opening) {
-      await this.waitFor(() => this.sessions.has(threadId) || this.startingTurns.get(threadId) !== opening, START_WAIT_MS);
+    for (let opening = this.startingTurns.get(threadId); opening && !session && !isRetry; opening = this.startingTurns.get(threadId)) {
+      const turn = opening;
+      await this.waitFor(() => this.sessions.has(threadId) || this.startingTurns.get(threadId) !== turn, START_WAIT_MS);
       session = this.sessions.get(threadId) ?? this.restoreSession(threadId, projectPath);
-      if (!session && (opening.signal.aborted || this.startingTurns.get(threadId) === opening)) {
+      if (session) break;
+      if (turn.signal.aborted || this.startingTurns.get(threadId) === turn) {
+        if (!isVoice && !this.closedTurns.has(turn.signal)) {
+          addUnread(threadId, [this.asText({ userMessage, images, pendingImages, audioTranscriptions })]);
+          this.setReaction(userDiscordMessage, "⏳");
+          await thread.send("-# 작업이 멈춰 이 메시지를 아직 전하지 못했습니다. 다음 메시지를 보내면 함께 전합니다.").catch(() => {});
+          return;
+        }
         await thread.send("*Claude 가 시작되지 않아 이 메시지를 전하지 못했습니다. 다시 보내 주세요.*").catch(() => {});
         return;
       }
@@ -1061,6 +1097,10 @@ export class SessionManager {
     }
     const starting = session ? undefined : new AbortController();
     if (starting) this.startingTurns.set(threadId, starting);
+    const abortController = session?.abortController ?? starting!;
+    let started = false;
+    const held = isVoice ? [] : takeUnread(threadId);
+    if (held.length > 0) userMessage = `[앞서 보냈지만 아직 읽지 못한 메시지]\n${held.join("\n\n")}\n\n[이번 메시지]\n${userMessage}`;
     this.setReaction(userDiscordMessage, "🤔");
 
     // 재시도(키 전환·401)로 다음 sendMessage 에 넘겼으면 그쪽이 대기열을 처리한다
@@ -1069,7 +1109,6 @@ export class SessionManager {
     // API 키 모드면 쉬는 중이 아닌 첫 키로 실행한다. 키가 한도·크레딧·인증 문제를 내면
     // 그 키를 쉬게 하고 다음 키로 같은 세션을 이어간다 (switchApiKey).
     // 쓸 수 있는 키가 없으면 이 기기에 로그인된 Claude Code 구독으로 실행한다.
-    const isVoice = this.isVoiceThread(threadId);
     const credential = pickCredential(isVoice);
     const apiKey = credentialSecret(credential);
     let keyProblem: { status?: number; detail: string } | null = null;
@@ -1083,6 +1122,7 @@ export class SessionManager {
       await thread.send(next?.kind === "subscription"
         ? `-# 한도 문제로 Claude Code 구독으로 전환해 이어서 진행합니다.`
         : `-# 인증 …${apiKey.slice(-6)} 한도 문제로 다른 인증으로 전환해 이어서 진행합니다.`).catch(() => {});
+      if (abortController.signal.aborted) return true; // 알리는 사이 멈췄다
       current.isProcessing = false;
       current.query = null;
       handedOff = true;
@@ -1106,8 +1146,6 @@ export class SessionManager {
         : userMessage;
       if (isVoice) this.voiceTurnInterrupted = false;
       this.emitMessage(threadId, 'user', displayMessage);
-
-      const abortController = session?.abortController ?? starting ?? new AbortController();
 
       const currentMode = session?.mode ?? "action";
       const modePrompt = this.getModePrompt(currentMode);
@@ -1241,6 +1279,7 @@ export class SessionManager {
           if (live) this.noteTiming(timing, message);
           if (message.type === "result") live?.end();
           if (message.type === "system" && message.subtype === "init") {
+            started = true;
             // First message: capture session ID
 
             // 서브세션인 경우: 기존 세션 정보 업데이트만
@@ -1462,7 +1501,7 @@ export class SessionManager {
         return;
       }
       // 되살린 세션의 대화 기록이 없으면(로컬에서 지웠거나 다른 기기) 새 세션으로 다시 보낸다
-      if (session && errMsg.includes("No conversation found")) {
+      if (session && errMsg.includes("No conversation found") && !abortController.signal.aborted) {
         console.warn(`[SessionManager] Stored session ${session.sessionId} missing for ${threadId} — starting fresh`);
         const queued = session.messageQueue;
         this.sessions.delete(threadId);
@@ -1474,6 +1513,7 @@ export class SessionManager {
           images, pendingImages, audioTranscriptions, userDiscordMessage, authRetried, keyRetries,
         );
         const fresh = this.sessions.get(threadId);
+        if (!fresh && !isVoice) addUnread(threadId, queued.splice(0).map((m) => this.asText(m)));
         if (fresh && queued.length > 0) {
           fresh.messageQueue.push(...queued);
           if (!fresh.isProcessing) this.processNextQueuedMessage(threadId, thread);
@@ -1488,9 +1528,9 @@ export class SessionManager {
       // that the next spawned cli.js inherits.
       if (isAuth401 && !authRetried && !errMsg.includes("aborted") && !process.env.ANTHROPIC_API_KEY) {
         console.warn(`[SessionManager] 401 on thread ${threadId} — refreshing bot token and retrying once...`);
-        if (session) { session.isProcessing = false; session.query = null; }
         const refreshed = await refreshBotToken().catch(() => false);
-        if (refreshed) {
+        if (refreshed && !abortController.signal.aborted) {
+          if (session) { session.isProcessing = false; session.query = null; }
           handedOff = true;
           await this.sendMessage(
             threadId, channelId, projectPath, userMessage, thread,
@@ -1500,7 +1540,7 @@ export class SessionManager {
         }
       }
 
-      if (!errMsg.includes("aborted")) {
+      if (!errMsg.includes("aborted") && !abortController.signal.aborted) {
         console.error(`Session error for thread ${threadId}:`, err);
         // Truncate error message to fit Discord's 2000 char limit
         const truncatedErr = errMsg.length > 1900 ? errMsg.slice(0, 1900) + "..." : errMsg;
@@ -1509,6 +1549,10 @@ export class SessionManager {
       this.setReaction(userDiscordMessage, "❌");
     } finally {
       if (starting && this.startingTurns.get(threadId) === starting) this.startingTurns.delete(threadId);
+      // 시작하기 전에 멈춘 턴의 글은 아무도 읽지 못했다
+      if (!started && !handedOff && !isVoice && abortController.signal.aborted && !this.closedTurns.has(abortController.signal)) {
+        addUnread(threadId, [this.asText({ userMessage, images, pendingImages, audioTranscriptions })]);
+      }
       if (session && !handedOff) {
         session.isProcessing = false;
         session.query = null;
@@ -1777,9 +1821,7 @@ export class SessionManager {
       return;
     }
 
-    session.abortController.abort();
-    this.sessions.delete(threadId);
-    this.forgetSession(threadId);
+    this.closeSession(threadId);
     await thread.send(`*Session stopped. Total cost: $${session.totalCostUsd.toFixed(4)}*`);
   }
 
@@ -1849,12 +1891,8 @@ export class SessionManager {
   async endSession(threadId: string, thread: ThreadChannel): Promise<void> {
     const session = this.sessions.get(threadId);
 
-    if (session) {
-      session.abortController.abort();
-      await thread.send(`*Session ended. Total cost: $${session.totalCostUsd.toFixed(4)}*`);
-      this.sessions.delete(threadId);
-    }
-    this.forgetSession(threadId);
+    this.closeSession(threadId);
+    if (session) await thread.send(`*Session ended. Total cost: $${session.totalCostUsd.toFixed(4)}*`);
 
     // Archive the thread
     await thread.setArchived(true);
@@ -1905,10 +1943,9 @@ export class SessionManager {
   async gracefulShutdown(): Promise<void> {
     clearInterval(this.cleanupInterval);
     this.isShuttingDown = true;
-    saveUnread(Object.fromEntries([...this.sessions.values()]
-      .filter((s) => isMainSession(s) && s.isProcessing)
-      .map((s) => [s.threadId, s.messageQueue.map((m) => m.userMessage).filter(Boolean)] as const)
-      .filter(([, texts]) => texts.length > 0)));
+    for (const session of this.sessions.values()) {
+      if (isMainSession(session) && !this.isVoiceThread(session.threadId)) addUnread(session.threadId, session.messageQueue.splice(0).map((m) => this.asText(m)));
+    }
 
     const interrupted = Array.from(this.sessions.values())
       .filter((session) => session.isProcessing && isMainSession(session)).length;

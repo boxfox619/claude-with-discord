@@ -33,7 +33,24 @@ export interface GuardContext {
 /** 실행 전에는 값을 알 수 없는 자리 */
 export const UNKNOWN = "\u0000";
 
+const SECRET_PATTERNS: [RegExp, string][] = [
+  [/(authorization\s*["']?\s*[:=]\s*["']?\s*(?:(?:bearer|bot|basic|token)\s+)?)(?!\$)[^\s"'`]+/gi, "$1…"],
+  [/\b((?:x-)?[\w-]*(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key)[\w-]*["']?\s*[:=]\s*["']?)(?![$\s"'])[^\s"'`&;|,}]+/gi, "$1…"],
+  [/(--(?:password|token|secret|api-key)[= ]["']?)(?![$"'])[^\s"'`]+/gi, "$1…"],
+  [/(\b(?:mysql|mariadb|mysqladmin|mysqldump)\b[^|;&\n]*?\s-p["']?)(?![$\s"'])[^\s"']+/g, "$1…"],
+  [/(\bredis-cli\b[^|;&\n]*?\s-a\s+["']?)(?![$\s"'])[^\s"']+/g, "$1…"],
+  [/(\bcurl\b[^|;&\n]*?\s(?:-u|--user)\s+["']?[^\s"':]+:)(?!\$)[^\s"']+/g, "$1…"],
+  [/(:\/\/[^\s/:@"']+:)(?!\$)[^\s@"']+@/g, "$1…@"],
+  [/(\/webhooks\/\d+\/)[\w-]+/g, "$1…"],
+  [/(hooks\.slack\.com\/services\/)[\w/]+/g, "$1…"],
+  [/(\/bot\d+:)[\w-]+/g, "$1…"],
+  [/\b(?:sk-|ghp_|gho_|github_pat_|xox[abprs]-|EAA|AKIA)[\w-]{12,}/g, "…"],
+];
+
+/** 사람에게 보여 줄 글에서 비밀값을 가린다. 실행·대조에는 원문을 쓴다 */
+export const redact = (text: string) => SECRET_PATTERNS.reduce((t, [pattern, to]) => t.replace(pattern, to), text);
+
 export const show = (text: string, max = 160) => {
-  const clean = text.replaceAll(UNKNOWN, "…").replace(/\s+/g, " ").trim();
+  const clean = redact(text).replaceAll(UNKNOWN, "…").replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
 };

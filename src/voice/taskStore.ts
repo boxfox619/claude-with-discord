@@ -17,7 +17,6 @@ export interface VoiceTask {
   startedAt?: number;
   finishedAt?: number;
   lastReply?: string;
-  unread?: string[]; // 멈출 때 워커가 아직 읽지 못한 메시지. 이어서 시킬 때 앞에 붙인다
   announced: boolean; // 끝난 뒤 음성으로 알렸는지
 }
 

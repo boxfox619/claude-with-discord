@@ -21,6 +21,8 @@ export interface Approval {
   toolName: string;
   input: Record<string, unknown>;
   cwd: string;
+  /** 판단하며 읽은 파일 내용. 승인 글에 함께 보인다 */
+  evidence: string;
   risks: Risk[];
   askedAt: number;
   status: ApprovalStatus;
@@ -31,8 +33,8 @@ export interface Approval {
   reminders: number;
   /** 음성 비서가 말로 알렸는지 */
   announced: boolean;
-  /** 재시작 뒤 승인 소식을 다시 전했는지 */
-  redelivered?: boolean;
+  /** 승인됐지만 실행 전에 봇이 다시 시작돼 또 묻는 것인지 */
+  reasked?: boolean;
 }
 
 export const DECISION_VALID_MS = 24 * 3600_000;
@@ -48,6 +50,24 @@ export function fingerprint(toolName: string, input: Record<string, unknown>, cw
   return createHash("sha256").update(JSON.stringify([toolName, actionInput(toolName, input), cwd, evidence])).digest("hex");
 }
 
+const KEY_CHARS = 16;
+
+/** 승인 버튼에 새기는 지문. 글을 올린 뒤 기록이 바뀌었으면 버튼이 듣지 않는다 */
+export const keyMark = (approval: Pick<Approval, "key">) => approval.key.slice(0, KEY_CHARS);
+
+/**
+ * 기록 파일은 작업도 고칠 수 있으므로 파일에 적힌 승인은 믿지 않고 다시 묻는다.
+ * 내용과 지문이 다른 요청은 버린다.
+ */
+function distrust(saved: Approval): Approval {
+  if (saved.status !== "pending" && saved.status !== "approved") return saved;
+  const genuine = saved.key === fingerprint(saved.toolName, saved.input, saved.cwd, saved.evidence);
+  const stale = saved.status === "approved" && Date.now() - (saved.decidedAt ?? 0) >= DECISION_VALID_MS;
+  if (!genuine || stale) return { ...saved, status: "expired" };
+  if (saved.status === "pending") return saved;
+  return { ...saved, status: "pending", decidedAt: undefined, messageId: undefined, askedAt: Date.now(), remindedAt: undefined, reminders: 0, announced: false, reasked: true };
+}
+
 export class ApprovalStore {
   private items: Approval[];
 
@@ -59,7 +79,7 @@ export class ApprovalStore {
     if (!existsSync(this.path)) return [];
     try {
       const saved: unknown = JSON.parse(readFileSync(this.path, "utf-8"));
-      return Array.isArray(saved) ? (saved as Approval[]) : [];
+      return Array.isArray(saved) ? (saved as Approval[]).map(distrust) : [];
     } catch (err) {
       console.error("[guard] approvals unreadable, starting empty:", err instanceof Error ? err.message : err);
       return [];
@@ -101,11 +121,16 @@ export class ApprovalStore {
     });
   }
 
-  add(fields: Pick<Approval, "key" | "askerThreadId" | "taskThreadId" | "taskId" | "title" | "toolName" | "input" | "cwd" | "risks">): Approval {
+  add(fields: Pick<Approval, "key" | "askerThreadId" | "taskThreadId" | "taskId" | "title" | "toolName" | "input" | "cwd" | "evidence" | "risks">): Approval {
     const approval: Approval = { ...fields, id: randomBytes(6).toString("hex"), askedAt: Date.now(), status: "pending", reminders: 0, announced: false };
     this.items = [...this.items, approval];
     this.save();
     return approval;
+  }
+
+  forgetDenied(taskId: number): void {
+    const denied = this.items.filter((a) => a.taskId === taskId && a.status === "denied");
+    denied.forEach((a) => this.update(a.id, { status: "expired" }));
   }
 
   update(id: string, patch: Partial<Approval>): Approval | undefined {
