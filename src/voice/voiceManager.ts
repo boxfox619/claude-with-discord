@@ -6,6 +6,8 @@ import type { HomeCam } from "./homeCam.js";
 import type { NightMode } from "./nightMode.js";
 import type { Client, ThreadChannel } from "discord.js";
 import { ChannelType } from "discord.js";
+import { mkdirSync } from "fs";
+import { resolve } from "path";
 import { getConfig } from "../config.js";
 import type { SessionManager } from "../claude/sessionManager.js";
 import type { VoiceConfig } from "../types.js";
@@ -16,15 +18,18 @@ import { VOICE_SYSTEM_PROMPT } from "./voicePrompt.js";
 import { chooseWorkerModel } from "./workerModel.js";
 
 const DEFAULTS = {
-  model: "claude-sonnet-5-5",
-  // 기본 문맥만 5만 토큰쯤이라 기준이 10만이면 도구를 쓰는 질문마다 요약이 걸려 답이 15~50초 늦었다(12-22 실측).
-  // 말하는 중에는 요약이 걸리지 않게 넉넉히 두고, 줄이는 일은 조용할 때 하는 미리 압축에 맡긴다
+  // 음성 도구만 싣는 가벼운 세션으로 견준 결과(12-23): 작업 맡기기 8.7초(5-5) → 3.9초(5-6). haiku 는 더 빠르지만 현황을 틀리게 말했다
+  model: "claude-sonnet-5-6",
+  // 말하는 중에 요약이 걸리면 답이 15~50초 늦는다(12-22 실측).
+  // 그래서 이 기준은 넉넉히 두고, 줄이는 일은 조용할 때 하는 미리 압축에 맡긴다 (기본 문맥은 5천 토큰)
   auto_compact_window: 200_000,
   idle_compact_after_ms: 5 * 60_000,
-  idle_compact_min_tokens: 90_000,
+  idle_compact_min_tokens: 40_000,
   max_running_tasks: 3,
   reply_timeout_ms: 50_000,
 };
+/** 비서 세션의 작업 폴더. 상위 폴더의 CLAUDE.md 는 settingSources 를 비워 읽지 않는다 */
+const VOICE_HOME = resolve(process.cwd(), "data", "voice-home");
 const VOICE_THREAD_NAME = "🎙️ 음성 비서";
 const THREAD_ARCHIVE_MINUTES = 10080; // 1주
 const BUSY_WAIT_MS = 20_000;
@@ -57,11 +62,14 @@ interface AskTurn {
   cancelled: boolean;
   /** 앞 답을 소리로 읽는 도중에 끊고 한 말 */
   cutOff: boolean;
+  /** 답을 쓰는 도중의 글 (첫 문장 소리를 미리 만들려고) */
+  onPartialText?: (text: string) => void;
   resolve: (text: string | null) => void;
 }
 
 interface PendingAsk {
   started: boolean;
+  onPartialText?: (text: string) => void;
   resolve: (text: string | null) => void;
 }
 
@@ -102,24 +110,28 @@ export class VoiceManager {
     this.registerProfile(thread.id);
     this.sessions.onMessage((threadId, role, content) => this.onSessionMessage(threadId, role, content));
     this.recoverAfterRestart();
+    this.sessions.prewarmVoice(thread);
     console.log(`[voice] Ready — voice thread ${thread.id}`);
   }
 
   private registerProfile(threadId: string): void {
+    mkdirSync(VOICE_HOME, { recursive: true });
     this.sessions.setVoiceProfile({
       threadId,
+      cwd: VOICE_HOME,
       systemPrompt: VOICE_SYSTEM_PROMPT,
       model: this.config.model,
       autoCompactWindow: this.config.auto_compact_window,
       createMcpServer: () => createVoiceMcpServer(this),
+      onPartialText: (text) => { if (this.pendingAsk?.started) this.pendingAsk.onPartialText?.(stripStatusLines(text)); },
     });
   }
 
   // ───────────── 음성 대화 ─────────────
 
   /** 말 한 번 → 답 한 번. 동시에 들어오면 차례로 처리한다 */
-  ask(text: string, options: { cutOff?: boolean } = {}): Promise<VoiceReply> {
-    const turn: AskTurn = { text: text.trim().slice(0, MAX_INPUT_CHARS), cancelled: false, cutOff: Boolean(options.cutOff), resolve: () => {} };
+  ask(text: string, options: { cutOff?: boolean; onPartialText?: (text: string) => void } = {}): Promise<VoiceReply> {
+    const turn: AskTurn = { text: text.trim().slice(0, MAX_INPUT_CHARS), cancelled: false, cutOff: Boolean(options.cutOff), onPartialText: options.onPartialText, resolve: () => {} };
     this.turns = [...this.turns, turn];
     const run = this.askChain
       .then(() => this.askOnce(turn))
@@ -180,7 +192,7 @@ export class VoiceManager {
     thread.send(`🎙️ ${turn.text}`).catch(() => {}); // 기록용이라 기다리지 않는다
 
     const answer = new Promise<string | null>((resolve) => { turn.resolve = resolve; });
-    const pending: PendingAsk = { started: false, resolve: turn.resolve };
+    const pending: PendingAsk = { started: false, onPartialText: turn.onPartialText, resolve: turn.resolve };
     this.pendingAsk = pending;
     this.sessions
       .sendMessage(thread.id, thread.parentId!, this.projectPath, prompt, thread)
