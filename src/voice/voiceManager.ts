@@ -2,6 +2,9 @@
  * 음성 비서: 디스코드 스레드 하나에 붙은 대화 세션(소넷)이 작업을 다른 스레드(워커)에 맡기고 관리한다.
  * 아이패드 시리 단축어 → HTTP(voiceHttp) → ask() → 음성 스레드 세션 → 답을 소리로 돌려준다.
  */
+import { ApprovalStore, type Approval } from "./approvals.js";
+import type { BoardSound } from "./boardSound.js";
+import { describeRisks, VoiceWorkerGuard } from "./workerGuard.js";
 import type { HomeCam } from "./homeCam.js";
 import type { NightMode } from "./nightMode.js";
 import type { Client, ThreadChannel } from "discord.js";
@@ -72,6 +75,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export class VoiceManager {
   private readonly store = new VoiceTaskStore();
+  private readonly approvals = new ApprovalStore();
+  private readonly guard: VoiceWorkerGuard;
   private readonly lastText = new Map<string, string>();
   private pendingAsk: PendingAsk | null = null;
   private askChain: Promise<unknown> = Promise.resolve();
@@ -85,7 +90,21 @@ export class VoiceManager {
     private readonly sessions: SessionManager,
     readonly nightMode: NightMode,
     readonly homeCam: HomeCam,
-  ) {}
+    sound: BoardSound,
+  ) {
+    this.guard = new VoiceWorkerGuard({
+      client,
+      sessions,
+      tasks: this.store,
+      approvals: this.approvals,
+      night: nightMode,
+      homeCam,
+      sound,
+      tell: (task, asker, message) => this.tellWorker(task, asker, message),
+      settle: (id) => this.settleTask(id),
+    });
+    sessions.setWorkerGuard(this.guard); // 끊긴 작업을 이어가기 전에 걸려 있어야 한다
+  }
 
   private get config(): VoiceConfig & typeof DEFAULTS {
     return { ...DEFAULTS, ...(getConfig().voice as VoiceConfig) };
@@ -102,6 +121,7 @@ export class VoiceManager {
     this.registerProfile(thread.id);
     this.sessions.onMessage((threadId, role, content) => this.onSessionMessage(threadId, role, content));
     this.recoverAfterRestart();
+    this.guard.start();
     console.log(`[voice] Ready — voice thread ${thread.id}`);
   }
 
@@ -175,7 +195,8 @@ export class VoiceManager {
     }
 
     const announced = this.unannouncedTasks();
-    const prompt = this.buildPrompt(turn, announced, this.cutTexts.filter((c) => Date.now() - c.at < CUT_TEXT_KEEP_MS).map((c) => c.text));
+    const waiting = this.approvals.pending().filter((a) => !a.announced);
+    const prompt = this.buildPrompt(turn, announced, waiting, this.cutTexts.filter((c) => Date.now() - c.at < CUT_TEXT_KEEP_MS).map((c) => c.text));
     this.cutTexts = [];
     thread.send(`🎙️ ${turn.text}`).catch(() => {}); // 기록용이라 기다리지 않는다
 
@@ -198,7 +219,10 @@ export class VoiceManager {
       return cancelled();
     }
     const timedOut = result === undefined;
-    if (!timedOut) announced.forEach((t) => this.store.update(t.id, { announced: true }));
+    if (!timedOut) {
+      announced.forEach((t) => this.store.update(t.id, { announced: true }));
+      waiting.forEach((a) => this.approvals.update(a.id, { announced: true }));
+    }
     this.scheduleIdleCompact(thread);
 
     const spoken = result ? stripStatusLines(result) : "";
@@ -220,12 +244,16 @@ export class VoiceManager {
     }
   }
 
-  private buildPrompt({ text, cutOff }: AskTurn, finished: VoiceTask[], cutTexts: string[]): string {
+  private buildPrompt({ text, cutOff }: AskTurn, finished: VoiceTask[], waiting: Approval[], cutTexts: string[]): string {
     const now = new Date().toLocaleString("ko-KR", { timeZone: "Asia/Seoul", dateStyle: "full", timeStyle: "short" });
     const parts = [`[지금 ${now}]`];
     if (finished.length > 0) {
       const lines = finished.map((t) => `- #${t.id} 「${t.title}」(${t.status}): ${(t.lastReply ?? "").slice(0, ANNOUNCE_CHARS)}`);
       parts.push(`[그 사이 끝난 맡긴 일]\n${lines.join("\n")}`);
+    }
+    if (waiting.length > 0) {
+      const lines = waiting.map((a) => `- #${a.taskId} 「${a.title}」: ${describeRisks(a).slice(0, ANNOUNCE_CHARS)}`);
+      parts.push(`[승인을 기다리는 일]\n${lines.join("\n")}`);
     }
     if (cutTexts.length > 0) {
       parts.push(`[답을 듣기 전에 이어서 말함]\n앞말: ${cutTexts.map((t) => `「${t}」`).join(" ")}\n앞말에 답하던 것은 끊겼다. 아래 새 말과 합쳐 한 번에 답하라. 앞말로 이미 한 일(맡기기, 글 보내기)은 되풀이하지 말고, 했는지 불확실하면 list_tasks 로 확인하라. 새 말이 앞말을 바꾸거나 취소하는 뜻이면 새 말을 따른다.`);
@@ -249,9 +277,9 @@ export class VoiceManager {
     if (role === "user") {
       this.lastText.delete(threadId);
       if (threadId === this.store.voiceThreadId && this.pendingAsk) this.pendingAsk.started = true;
-      // 대기열에 있던 후속 지시가 이제 시작됐다
+      // 대기열에 있던 후속 지시가 이제 시작됐거나, 끝난·멈춘 작업에 디스코드에서 직접 말을 걸었다
       const task = this.store.findByThread(threadId);
-      if (task && task.status !== "running" && task.status !== "stopped") {
+      if (task && task.status !== "running") {
         this.store.update(task.id, { status: "running", finishedAt: undefined });
       }
       return;
@@ -351,10 +379,7 @@ export class VoiceManager {
     if (task.status !== "running" && this.runningCount() >= this.config.max_running_tasks) {
       return `지금 ${this.config.max_running_tasks}개가 돌고 있어 작업 #${id} 은 하나가 끝난 뒤 다시 보내야 합니다.`;
     }
-    this.store.update(id, { status: "running", announced: false, finishedAt: undefined });
-    // 알림 글 전송이 실패해도 모델은 이미 걸려 있으므로 후속 지시는 그대로 보낸다
-    await this.restoreWorkerModel(task).catch((err) => console.error(`[voice] Task #${id} model restore:`, err));
-    return this.sendToThread(task.threadId, message);
+    return this.continueTask(task, message, true);
   }
 
   /** 멈췄거나 시작 전에 끊긴 작업은 후속 지시 때 새 세션이 뜨므로 고른 모델을 다시 건다 */
@@ -370,13 +395,61 @@ export class VoiceManager {
   async stopTask(id: number): Promise<string> {
     const task = this.store.get(id);
     if (!task) return `작업 ${id} 를 찾지 못했습니다.`;
-    if (task.threadId && task.status === "running") {
-      const thread = await this.fetchThread(task.threadId);
-      if (thread) await this.sessions.stopSession(task.threadId, thread);
-    }
+    // 멈추는 동안 끝난 것으로 처리되거나 다음 지시가 시작되지 않게 상태부터 바꾼다
     this.store.update(id, { status: "stopped", finishedAt: Date.now(), announced: true });
+    this.guard.expireTask(id);
+    let stopped = true;
+    if (task.threadId) {
+      const result = await this.sessions.abortTurn(task.threadId);
+      stopped = result.stopped;
+      if (result.unread.length > 0) this.store.update(id, { unread: [...(task.unread ?? []), ...result.unread] });
+      const thread = await this.fetchThread(task.threadId);
+      thread?.send("-# 음성 비서가 작업을 멈췄습니다. 후속 지시를 보내면 이어서 합니다.").catch(() => {});
+    }
     await this.pump();
-    return `작업 #${id} 을 멈췄습니다.`;
+    return stopped
+      ? `작업 #${id} 을 멈췄습니다. 후속 지시를 보내면 하던 대화에서 이어집니다.`
+      : `작업 #${id} 에 멈추라고 했지만 아직 정리 중입니다. 잠시 뒤 후속 지시를 보내면 이어집니다.`;
+  }
+
+  waitingApproval(id: number): string | undefined {
+    const waiting = this.approvals.pending(id);
+    return waiting.length > 0 ? waiting.map(describeRisks).join(" / ").slice(0, ANNOUNCE_CHARS) : undefined;
+  }
+
+  rejectApproval(id: number): string {
+    if (!this.store.get(id)) return `작업 ${id} 를 찾지 못했습니다.`;
+    const count = this.guard.rejectTask(id);
+    return count > 0 ? `작업 #${id} 의 승인 요청 ${count}건을 거절했습니다.` : `작업 #${id} 에 기다리는 승인 요청이 없습니다.`;
+  }
+
+  /** 승인 소식을 워커에게 전한다. 끝난 작업이면 다시 이어서 하게 하며, 동시 실행 제한은 보지 않는다 */
+  private async tellWorker(task: VoiceTask, askerThreadId: string, message: string): Promise<void> {
+    if (!task.threadId || this.store.get(task.id)?.status === "stopped") return;
+    const asker = askerThreadId === task.threadId ? undefined : this.sessions.getSession(askerThreadId);
+    const askerThread = asker ? await this.fetchThread(askerThreadId) : null;
+    if (asker && askerThread) {
+      await this.sessions.sendMessage(askerThreadId, asker.channelId, asker.projectPath, message, askerThread);
+      return;
+    }
+    await this.continueTask(task, message, false);
+  }
+
+  /** 하던 대화에 이어서 시킨다. 대화 기록이 없으면 원래 지시부터 알려 준다 */
+  private async continueTask(task: VoiceTask, message: string, echo: boolean): Promise<string> {
+    const threadId = task.threadId!;
+    const hasContext = Boolean(this.sessions.getSession(threadId)) || this.hasStoredSession(threadId);
+    const parts = [
+      ...(hasContext ? [] : [`[앞서 맡긴 일]\n${task.instructions}`, ...(task.lastReply ? [`[앞서 한 마지막 보고]\n${task.lastReply}`] : [])]),
+      ...(task.unread?.length ? [`[멈추기 전에 보냈지만 읽지 못한 메시지]\n${task.unread.join("\n\n")}`] : []),
+    ];
+    this.store.update(task.id, { status: "running", announced: false, finishedAt: undefined, unread: undefined });
+    // 알림 글 전송이 실패해도 모델은 이미 걸려 있으므로 후속 지시는 그대로 보낸다
+    await this.restoreWorkerModel(task).catch((err) => console.error(`[voice] Task #${task.id} model restore:`, err));
+    const prompt = parts.length > 0 ? `${parts.join("\n\n")}\n\n[이번 지시]\n${message}` : message;
+    const sent = await this.push(threadId, prompt, echo ? message : null);
+    if (!sent.ok) this.settleTask(task.id);
+    return sent.text;
   }
 
   private runningCount(): number {
@@ -411,7 +484,11 @@ export class VoiceManager {
     await thread.send(`🎙️ 음성 비서가 맡긴 작업 #${task.id} · 모델 ${this.modelLabel(task)}\n>>> ${task.instructions.slice(0, 1800)}`).catch(() => {});
     const model = this.workerModel(task);
     if (model) await this.sessions.setModel(thread.id, model, model, thread);
-    const prompt = `${task.instructions}\n\n[보고 방식]\n음성 비서가 맡긴 작업이다. 끝나면 마지막 메시지에 결과를 3~5줄로 요약하라. 사용자 결정이나 승인이 필요하면 마지막 줄에 무엇을 결정해야 하는지 분명히 적고 멈춰라.`;
+    if (this.store.get(task.id)?.status !== "running") return;
+    const prompt = `${task.instructions}\n\n[보고 방식]\n음성 비서가 맡긴 작업이다. 끝나면 마지막 메시지에 결과를 3~5줄로 요약하라. 사용자 결정이나 승인이 필요하면 마지막 줄에 무엇을 결정해야 하는지 분명히 적고 멈춰라.
+
+[실행 규칙]
+사용자는 자리에 없어 승인 창을 누를 수 없다. 보통 명령은 묻지 않고 실행된다. 되돌릴 수 없는 삭제, 외부 발송(메일·메시지·고객 연락), 돈·결제·광고 예산, 라이브 DB·설정 변경은 사용자가 승인해야 하며, 시도하면 승인 요청이 대신 올라가고 실행은 보류된다. 도구가 막지 않더라도(브라우저 조작 등) 이 네 가지는 승인 없이 하지 마라. 보류되면 기다리지 말고 나머지를 끝내라. 지울 때는 경로를 글자 그대로 적어라.`;
     this.sessions
       .sendMessage(thread.id, channel.id, this.projectPath, prompt, thread)
       .catch((err) => console.error(`[voice] Task #${task.id} session error:`, err))
@@ -421,7 +498,7 @@ export class VoiceManager {
   /** 결과 메시지 없이 끝난 경우(오류 등) 정리한다 */
   private settleTask(id: number): void {
     const task = this.store.get(id);
-    if (!task?.threadId || task.status !== "running") return;
+    if (!task?.threadId || task.status !== "running" || this.sessions.isClosing) return;
     if (this.sessions.getSession(task.threadId)?.isProcessing) return;
     this.finishTask(task, "failed", this.lastText.get(task.threadId) ?? "오류로 멈췄습니다. 디스코드 스레드를 확인하세요.");
   }
@@ -506,17 +583,30 @@ export class VoiceManager {
 
   async sendToThread(threadId: string, message: string): Promise<string> {
     if (threadId === this.store.voiceThreadId) return "음성 비서 자신의 스레드에는 보낼 수 없습니다.";
+    const task = this.store.findByThread(threadId);
+    if (task) return this.sendToTask(task.id, message);
+    return (await this.push(threadId, message, message)).text;
+  }
+
+  /** 스레드의 세션에 글을 넣는다. echo 는 디스코드에 남길 글 (없으면 남기지 않는다) */
+  private async push(threadId: string, message: string, echo: string | null): Promise<{ ok: boolean; text: string }> {
     const thread = await this.fetchThread(threadId);
-    if (!thread) return "스레드를 찾지 못했습니다.";
+    if (!thread) return { ok: false, text: "스레드를 찾지 못했습니다." };
     const projectPath = getConfig().channel_project_map[thread.parentId ?? ""];
-    if (!projectPath) return "Claude 가 연결된 채널의 스레드가 아닙니다.";
+    if (!projectPath) return { ok: false, text: "Claude 가 연결된 채널의 스레드가 아닙니다." };
     if (thread.archived) await thread.setArchived(false).catch(() => {});
-    await thread.send(`🎙️ (음성으로 전달) ${message.slice(0, 1800)}`).catch(() => {});
+    if (echo) await thread.send(`🎙️ (음성으로 전달) ${echo.slice(0, 1800)}`).catch(() => {});
+    if (this.sessions.declinePending(threadId, message)) {
+      return { ok: true, text: "승인을 기다리며 멈춰 있던 세션에 말씀을 전했습니다. 기다리던 실행은 승인하지 않았습니다. 실행하려면 디스코드에서 승인해야 합니다." };
+    }
     const busy = this.sessions.getSession(threadId)?.isProcessing;
+    const task = this.store.findByThread(threadId);
     this.sessions
       .sendMessage(threadId, thread.parentId!, projectPath, message, thread)
-      .catch((err) => console.error(`[voice] send_to_thread ${threadId} failed:`, err));
-    return busy ? "작업 중이라 끝난 뒤 이어서 처리하도록 대기열에 넣었습니다." : "전달했습니다.";
+      .catch((err) => console.error(`[voice] message to ${threadId} failed:`, err))
+      .finally(() => { if (task) this.settleTask(task.id); });
+    if (!busy) return { ok: true, text: "전달했습니다." };
+    return { ok: true, text: task ? "작업 중이라 지금 하는 단계가 끝나는 대로 읽습니다." : "작업 중이라 끝난 뒤 이어서 처리하도록 대기열에 넣었습니다." };
   }
 
   // ───────────── 디스코드 ─────────────

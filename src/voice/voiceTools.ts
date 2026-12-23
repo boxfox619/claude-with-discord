@@ -44,7 +44,8 @@ function minutesAgo(ts?: number): number | undefined {
   return ts ? Math.round((Date.now() - ts) / 60_000) : undefined;
 }
 
-function describeTask(task: VoiceTask, model: string, chars: number) {
+function describeTask(manager: VoiceManager, task: VoiceTask, chars: number) {
+  const model = manager.modelLabel(task);
   return {
     id: task.id,
     title: task.title,
@@ -52,6 +53,7 @@ function describeTask(task: VoiceTask, model: string, chars: number) {
     model,
     minutes_since_created: minutesAgo(task.createdAt),
     minutes_since_finished: minutesAgo(task.finishedAt),
+    approval_waiting: manager.waitingApproval(task.id),
     last_reply: task.lastReply?.slice(0, chars),
   };
 }
@@ -85,7 +87,7 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
     "List tasks dispatched from voice, newest first.",
     { include_finished: z.boolean().optional().describe("Include done/failed tasks (default true, last 10)") },
     async ({ include_finished }) => {
-      const tasks = manager.listTasks(include_finished ?? true).map((t) => describeTask(t, manager.modelLabel(t), SUMMARY_CHARS));
+      const tasks = manager.listTasks(include_finished ?? true).map((t) => describeTask(manager, t, SUMMARY_CHARS));
       return textResult(tasks.length > 0 ? tasks : "맡긴 작업이 없습니다.");
     },
   );
@@ -96,7 +98,7 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
     { id: z.number().int().describe("Task id") },
     async ({ id }) => {
       const task = manager.getTask(id);
-      return textResult(task ? describeTask(task, manager.modelLabel(task), DETAIL_CHARS) : `작업 ${id} 를 찾지 못했습니다.`);
+      return textResult(task ? describeTask(manager, task, DETAIL_CHARS) : `작업 ${id} 를 찾지 못했습니다.`);
     },
   );
 
@@ -109,9 +111,16 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
 
   tool(
     "stop_task",
-    "Stop a running or queued dispatched task.",
+    "Stop a running or queued dispatched task. Its conversation is kept, so send_to_task can pick the work up again later.",
     { id: z.number().int() },
     async ({ id }) => textResult(await manager.stopTask(id)),
+  );
+
+  tool(
+    "reject_approval",
+    "Turn down everything a dispatched task is currently asking approval for. The worker skips it and finishes the rest. Approving is not possible here: the user presses the button in Discord.",
+    { id: z.number().int().describe("Task id") },
+    async ({ id }) => textResult(manager.rejectApproval(id)),
   );
 
   tool(
