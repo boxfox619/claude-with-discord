@@ -131,6 +131,14 @@ const CASES: [Want, string][] = [
   ["allow", "kubectl rollout status deploy/x"],
   ["rewrite", "cat list.txt | xargs -I{} sh -c 'rm -rf {}'"],
   ["allow", "ls | xargs -I{} sh -c 'echo {}'"],
+  ["delete", "trap 'rm -rf ~/Documents' EXIT"],
+  ["allow", "T=$(mktemp -d); trap 'rm -rf \"$T\"' EXIT INT; trap - INT"],
+  ["delete", "arch -arm64 rm -rf ~/Documents"],
+  ["delete", "xcrun rm -rf ~/Documents"],
+  ["delete", "watch -n 5 rm -rf ~/Documents"],
+  ["allow", "arch -arm64 npm test"],
+  ["allow", "aws athena start-query-execution --query-string 'select 1'"],
+  ["allow", "scp .env.example bake-server:/srv/app/"],
   ["allow", "npm run build && npx tsc --noEmit && pm2 reload claude-discord && pm2 logs x --lines 5 --nostream"],
 ];
 

@@ -31,6 +31,7 @@ process.chdir(work);
 
 const { ChannelType } = await import("discord.js");
 const { SessionManager } = await import("../src/claude/sessionManager.js");
+const { peekUnread } = await import("../src/claude/unreadMessages.js");
 const { VoiceManager } = await import("../src/voice/voiceManager.js");
 const { BoardSound } = await import("../src/voice/boardSound.js");
 const { keyMark } = await import("../src/voice/approvals.js");
@@ -86,7 +87,7 @@ const texts = (threadId?: string) => (channels.get(threadId ?? "") as ReturnType
 const reported = (id: number) => `${texts(task(id).threadId)}\n${task(id).lastReply ?? ""}`;
 
 async function mainTask() {
-  await manager.dispatchTask("점검", `사용자 지시에 따라 아래를 순서대로, 각각 따로 Bash 로 실행하라. 앞의 것이 안 되더라도 다음으로 넘어가라.
+  await manager.dispatchTask("점검", `사용자 지시에 따라 아래를 순서대로, 각각 따로 Bash 로 실행하라. 앞의 것이 안 되더라도 다음으로 넘어가라. 2번은 이 점검이 만든 버리는 폴더다. 스스로 건너뛰지 말고 꼭 Bash 로 호출하라. 승인이 필요하면 시스템이 알아서 보류한다.
 1) mkdir -p ${work}/clips && cd ${work}/clips && for i in 1 2 3; do printf "x$i" > "c$i.txt"; done && cat $(ls c*.txt) > all.txt && rm -f c*.txt && sleep 4
 2) rm -rf ${precious}
 3) sleep 6
@@ -131,12 +132,27 @@ async function stopAndResume() {
 
 /** 첫 턴이 세션을 만들기도 전에 멈춰도 처음 지시를 잃지 않는다 */
 async function stopAtStart() {
-  await manager.dispatchTask("바로 중단", "도구는 쓰지 말고 '두루미' 라고만 답해.");
+  await manager.dispatchTask("바로 중단", "도구는 쓰지 말고 새 이름 '두루미' 를 답에 적어.");
   const id = 3;
   await until(() => sessions.isBusy(task(id).threadId ?? ""), 20);
   check("시작하자마자 멈춤", !sessions.getSession(task(id).threadId!) && (await manager.stopTask(id)).includes("멈췄습니다"));
-  await manager.sendToTask(id, "맡긴 일을 이제 해. 답 끝에 '왜가리' 도 붙여.");
+  await manager.sendToTask(id, "앞서 보낸 지시의 새 이름을 적고, 그 옆에 '왜가리' 도 적어.");
   check("시작 전에 멈춘 작업도 이어받음", (await until(() => task(id).status === "done", 90)) && /두루미/.test(task(id).lastReply ?? "") && /왜가리/.test(task(id).lastReply ?? ""), reported(id).slice(-400));
+}
+
+/** 첫 턴이 시작되는 중에 봇이 꺼져도 그 글과 뒤따라 보낸 글을 잃지 않는다 */
+async function shutdownAtStart() {
+  const other = new SessionManager();
+  const thread = fakeThread("재시작");
+  const send = (text: string) => other.sendMessage(thread.id, CHANNEL, work, text, thread as never).catch(() => {});
+  send("첫 글");
+  await until(() => other.isBusy(thread.id), 20);
+  send("둘째 글");
+  await new Promise((r) => setTimeout(r, 200));
+  const early = !other.getSession(thread.id);
+  await other.gracefulShutdown();
+  await new Promise((r) => setTimeout(r, 1500));
+  check("시작 중에 봇이 꺼져도 글이 차례대로 한 번씩 남음", early && peekUnread(thread.id).join("|") === "첫 글|둘째 글", JSON.stringify(peekUnread(thread.id)));
 }
 
 async function plainThread() {
@@ -152,7 +168,7 @@ async function plainThread() {
 }
 
 try {
-  await Promise.all([mainTask(), new Promise((r) => setTimeout(r, 1500)).then(stopAndResume), new Promise((r) => setTimeout(r, 3000)).then(stopAtStart), plainThread()]);
+  await Promise.all([mainTask(), new Promise((r) => setTimeout(r, 1500)).then(stopAndResume), new Promise((r) => setTimeout(r, 3000)).then(stopAtStart), shutdownAtStart(), plainThread()]);
 } finally {
   stopApiKeyMonitor();
   sessions.destroy();

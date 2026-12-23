@@ -1,5 +1,6 @@
 /** 셸 명령을 따라가며 지우기·보내기·돈·라이브 변경을 찾는다. 실행은 하지 않는다 */
-import { existsSync, readFileSync, statSync } from "fs";
+import { existsSync, statSync } from "fs";
+import { ReadTimeout, readText } from "./files.js";
 import { basename, resolve } from "path";
 import { inspectCode, isLocalHost, judgeRequest, looksLikeTest, sqlWrite } from "./content.js";
 import { createdByTask, isCleanWorktree, isLinkedWorktree, judgePath } from "./paths.js";
@@ -34,11 +35,11 @@ const REDIS_WRITE = /^(set\w*|del|unlink|flush(all|db)|expire\w*|persist|rename\
 /** 클라우드 도구에서 다음 낱말을 값으로 받는 옵션 */
 const CLOUD_VALUE_OPTIONS = /^--(profile|region|output|endpoint-url|query|color|ca-bundle|cli-[\w-]+-timeout|project|account|zone|format|configuration|token|scope|cwd|app|config|env)$|^-[atcAPS]$/;
 /** 바꾸는 것처럼 보이지만 조회·접속·내 설정인 것 */
-const CLOUD_HARMLESS = /^(aws (configure|sso|logs (start|stop)-(query|live-tail)|ssm (start|resume|terminate)-session)|gcloud (config|auth|components|compute start-iap-tunnel))\b/;
+const CLOUD_HARMLESS = /^(aws (configure|sso|athena start-query-|logs (start|stop)-(query|live-tail)|ssm (start|resume|terminate)-session)|gcloud (config|auth|components|compute start-iap-tunnel))\b/;
 const CLOUD_SEND = /^aws ((ses|sesv2) send-|sns publish|pinpoint(-\w+)* send-|connect start-outbound)/;
 const PM2_STOPS = /^(delete|del|stop|kill|flush)$/;
 const WEBHOOK_NAME = /webhook|slack|discord|telegram/i;
-const ENV_FILE = /(^|\/)\.env(\.|$)/;
+const ENV_FILE = /(^|\/)\.env(\.(?!example|sample|template)|$)/;
 /** 승인 검사를 끈 다른 AI. 그 안에서 하는 일은 여기서 볼 수 없다 */
 const UNGUARDED_AI = /^--(dangerously-|allow-dangerously-|yolo$)|^bypassPermissions$|^--permission-mode=bypassPermissions$/;
 const CLOUD_WRITE = /^(create|delete|destroy|send-command|put|update|modify|terminate|reboot|start|stop|attach|detach|remove|set|add|disable|enable|restore|reset|purge|deregister|revoke|authorize)(-|$)/;
@@ -315,10 +316,11 @@ export class CommandInspector {
     try {
       const stat = statSync(path);
       if (!stat.isFile() || stat.size > MAX_SCRIPT_BYTES) return null;
-      const text = readFileSync(path, "utf-8");
+      const text = readText(path);
       this.read.push(text);
       return text;
-    } catch {
+    } catch (err) {
+      if (err instanceof ReadTimeout) throw err;
       return null;
     }
   }
@@ -353,12 +355,19 @@ export class CommandInspector {
       case "caffeinate":
       case "setsid":
       case "stdbuf":
+      case "xcrun":
       case "ionice":
       case "nice":
         return again(skipOptions(args, /^-[nct]$/));
       case "timeout":
       case "gtimeout":
         return again(skipOptions(args, /^-[ks]$/).slice(1));
+      case "arch":
+        return again(args.filter((a, i) => i > 0 || !a.startsWith("-")));
+      case "watch":
+        return nested(skipOptions(args, /^-n$/).join(" "));
+      case "trap":
+        return args.length > 1 && !args[0].startsWith("-") ? nested(args[0]) : undefined;
       case "eval":
         return nested(args.join(" "));
       case "su":
@@ -783,7 +792,7 @@ export class CommandInspector {
   private envDatabase(scope: Scope): string | undefined {
     const path = scope.remote ? null : this.place(".env", scope);
     try {
-      return path ? readFileSync(path, "utf-8").match(/^\s*(?:export\s+)?DATABASE_URL\s*=\s*["']?([^"'\s]+)/m)?.[1] : undefined;
+      return path ? readText(path).match(/^\s*(?:export\s+)?DATABASE_URL\s*=\s*["']?([^"'\s]+)/m)?.[1] : undefined;
     } catch {
       return undefined;
     }

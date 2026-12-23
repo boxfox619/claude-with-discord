@@ -1,7 +1,8 @@
 /** 지우려는 경로가 다시 만들 수 있거나 되살릴 수 있는 것인지 본다 */
 import { execFileSync } from "child_process";
-import { existsSync, lstatSync, readdirSync, realpathSync } from "fs";
+import { existsSync, lstatSync, realpathSync } from "fs";
 import { basename, dirname, join, normalize, resolve } from "path";
+import { ReadTimeout, readNames } from "./files.js";
 import { UNKNOWN, type GuardContext } from "./types.js";
 
 export type PathVerdict = "safe" | "risky" | "unknown";
@@ -18,15 +19,22 @@ const MAX_BRACE_MATCHES = 200;
 /** 봇이 멈추지 않게 git 으로 하나씩 확인하는 개수를 묶는다 */
 const MAX_CHECKED_MATCHES = 40;
 
+/** 한 번 시간을 넘기면 잠시 git 확인을 건너뛴다. 되살릴 수 있는지 모르는 것으로 보아 승인을 묻는다 */
+const GIT_PAUSE_MS = 10_000;
+let gitPausedUntil = 0;
+
 function git(dir: string, args: string[]): string | null {
+  if (Date.now() < gitPausedUntil) return null;
   try {
     return execFileSync("git", ["-c", "core.fsmonitor=false", "-C", dir, ...args], {
       encoding: "utf-8",
       timeout: GIT_TIMEOUT_MS,
+      killSignal: "SIGKILL",
       stdio: ["ignore", "pipe", "ignore"],
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     }).trim();
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ETIMEDOUT") gitPausedUntil = Date.now() + GIT_PAUSE_MS;
     return null;
   }
 }
@@ -107,8 +115,17 @@ function expandBraces(path: string): string[] | null {
   return paths;
 }
 
-/** 맞는 파일이 없으면 빈 목록, 너무 많으면 null */
+/** 맞는 파일이 없으면 빈 목록, 너무 많거나 폴더를 제때 읽지 못하면 null */
 function expandGlob(path: string): string[] | null {
+  try {
+    return matchGlob(path);
+  } catch (err) {
+    if (err instanceof ReadTimeout) return null;
+    throw err;
+  }
+}
+
+function matchGlob(path: string): string[] | null {
   let found = ["/"];
   for (const part of path.split("/").filter(Boolean)) {
     if (!/[*?[]/.test(part)) {
@@ -118,8 +135,9 @@ function expandGlob(path: string): string[] | null {
     const pattern = globToRegExp(part);
     found = found.flatMap((dir) => {
       try {
-        return readdirSync(dir).filter((name) => pattern.test(name) && (part.startsWith(".") || !name.startsWith("."))).map((name) => join(dir, name));
-      } catch {
+        return readNames(dir).filter((name) => pattern.test(name) && (part.startsWith(".") || !name.startsWith("."))).map((name) => join(dir, name));
+      } catch (err) {
+        if (err instanceof ReadTimeout) throw err;
         return [];
       }
     });
