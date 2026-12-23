@@ -3,7 +3,7 @@
  * 받아 적기는 이 Mac 의 위스퍼 서버(whisper-stt)를 쓴다. 시계는 가짜라 소리 길이만큼 기다리지 않는다.
  */
 import vm from "vm";
-import { Hearing } from "../../src/voice/hear.js";
+import { Hearing, parseWake } from "../../src/voice/hear.js";
 import { isEndCommand, parseViewCommand } from "../../src/voice/boardCommands.js";
 import { ECHO_SCRIPT } from "../../src/voice/board/echoScript.js";
 import { LISTEN_SCRIPT } from "../../src/voice/board/listenScript.js";
@@ -15,10 +15,10 @@ const ECHO_DELAY = 0.09 * RATE;
 
 export interface Reply { afterMs: number; text: string; pcm: Float32Array | null }
 export interface SimEvent { at: number; type: string; text: string }
-export interface SimOptions { mic: Float32Array; echoGain?: number; reply?: (text: string, count: number) => Reply | null; storage?: Map<string, string> }
+export interface SimOptions { mic: Float32Array; echoGain?: number; reply?: (text: string, count: number) => Reply | null; storage?: Map<string, string>; /** 두 번째 조각부터 위스퍼가 「클로드」를 놓친 것으로 한다 */ losesName?: boolean }
 type Fetched = { ok: boolean; status: number; headers: { get(name: string): string | null }; json(): Promise<unknown>; blob(): Promise<unknown> };
 
-export async function runBoard({ mic, echoGain = 0, reply, storage = new Map() }: SimOptions): Promise<{ events: SimEvent[]; heard: string[] }> {
+export async function runBoard({ mic, echoGain = 0, reply, storage = new Map(), losesName = false }: SimOptions): Promise<{ events: SimEvent[]; heard: string[] }> {
   const startedAt = 1_000_000;
   let now = startedAt;
   let nextId = 1;
@@ -76,6 +76,10 @@ export async function runBoard({ mic, echoGain = 0, reply, storage = new Map() }
     if (url.startsWith("/voice/board/hear")) {
       return new Promise((ok) => {
         inFlight = hearing.hear(Buffer.from(init.body as ArrayBuffer), url.includes("follow=1") ? "yes" : url.includes("follow=2") ? "joined" : "no").then((h) => {
+          if (h && losesName && heard.length) {
+            const text = h.text.replace(/클로드[야아]?[.,!?]?/g, "").trim();
+            Object.assign(h, { text, ...parseWake(text, h.follow) });
+          }
           if (h) heard.push(`${h.seconds}s ${h.text}`);
           const body = {
             heard: h?.text, wake: h?.wake, command: h?.command, mine: h?.mine === true,

@@ -67,6 +67,7 @@ const REPLY_KEEP_MS = 5 * 60_000;
 const FIRST_PIECE_CHARS = 12; // 첫 토막은 짧게 (빨리 읽기 시작하려고)
 const NEXT_PIECE_CHARS = 60;
 const MAX_PIECES = 6;
+const TTS_HEDGE_MS = 1_300; // 소리 만들기는 보통 1초 안팎인데 가끔 3~6초로 늘어진다
 
 /** 읽을 글을 문장 단위 토막으로 나눈다. 너무 짧은 문장은 다음 문장과 붙인다 */
 export function splitForSpeech(text: string): string[] {
@@ -84,6 +85,35 @@ export function splitForSpeech(text: string): string[] {
   }
   if (current.trim()) pieces.push(current.trim());
   return pieces.length > 0 ? pieces : [text];
+}
+
+/** 첫 토막이 늦으면 같은 소리를 한 번 더 청해 먼저 온 것을 쓴다. 둘 다 실패하면 null */
+export function firstOf(make: () => Promise<Buffer | null>, hedgeMs = TTS_HEDGE_MS): Promise<Buffer | null> {
+  return new Promise((done) => {
+    let running = 0;
+    let hedged = false;
+    const run = () => {
+      running++;
+      make()
+        .catch(() => null)
+        .then((audio) => {
+          running--;
+          if (!audio && !hedged) return hedge();
+          if (!audio && running > 0) return;
+          hedged = true; // 끝났으면 예비 요청을 내지 않는다
+          clearTimeout(timer);
+          done(audio);
+        });
+    };
+    const hedge = () => {
+      if (hedged) return;
+      hedged = true;
+      run();
+    };
+    const timer = setTimeout(hedge, hedgeMs);
+    run();
+    timer.unref();
+  });
 }
 const MIN_TOKEN_LENGTH = 24;
 const MAX_HEADER_CHARS = 800; // 한글은 URL 인코딩하면 9배로 커진다
@@ -233,7 +263,7 @@ export function startVoiceHttp(
       const spoken = extractTextForTTS(result.reply);
       // 현황판 화면(parts=1)에는 첫 문장 소리부터 주고 나머지는 이어서 가져가게 한다. 긴 답을 통째로 만들면 10초 넘게 조용하다
       const pieces = req.query.parts === "1" ? splitForSpeech(spoken) : [spoken];
-      const sounds = pieces.map((piece) => generateAudio(piece).catch(() => null));
+      const sounds = pieces.map((piece, i) => (i === 0 ? firstOf(() => generateAudio(piece)) : generateAudio(piece).catch(() => null)));
       const audio = await sounds[0];
       console.log(`[voice] tts first ${Date.now() - ttsStartedAt}ms (${result.reply.length}자, ${pieces.length}토막)`);
       if (!audio) {
