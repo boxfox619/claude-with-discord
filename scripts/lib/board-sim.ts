@@ -75,7 +75,7 @@ export async function runBoard({ mic, echoGain = 0, reply, storage = new Map(), 
   const fakeFetch = (url: string, init: { body: ArrayBuffer | string; signal?: AbortSignal }) => {
     if (url.startsWith("/voice/board/hear")) {
       return new Promise((ok) => {
-        inFlight = hearing.hear(Buffer.from(init.body as ArrayBuffer), url.includes("follow=1") ? "yes" : url.includes("follow=2") ? "joined" : "no").then((h) => {
+        inFlight = hearing.hear(Buffer.from(init.body as ArrayBuffer), url.includes("follow=1") ? "yes" : url.includes("follow=2") ? "joined" : url.includes("follow=3") ? "called" : "no").then((h) => {
           if (h && losesName && heard.length) {
             const text = h.text.replace(/클로드[야아]?[.,!?]?/g, "").trim();
             Object.assign(h, { text, ...parseWake(text, h.follow) });

@@ -276,8 +276,8 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     // 보내기를 미뤄 둔 명령이 있으면 그 뒤에 이어 붙여 통째로 다시 받아 적는다
     if (before) { item = join(before.item, item); while (queue.length && item.ms < MAX_COMMAND_MS) item = join(item, queue.shift()); }
     // 명령을 이미 알아들은 뒤에는 이어 붙인 소리에서 「클로드」를 놓쳐도 명령으로 받는다 (2).
-    // 부르기만 한 조각에 이어 붙였을 때도 이름을 놓치면 부름 없이 한 말로 본다 (1). 부름 없는 새 말(1)은 사용자 목소리일 때만 Mac 이 명령으로 준다
-    var follow = before ? (before.command ? 2 : 1) : (busy || Date.now() < followUntil + item.ms + 1500) ? 1 : 0;
+    // 부르기만 한 조각에 이어 붙였을 때도 이름을 놓치면 부름 없이 한 말로 본다 (3). 부름 없는 새 말(1)은 사용자 목소리일 때만 Mac 이 명령으로 준다
+    var follow = before ? (before.command ? 2 : 3) : (busy || Date.now() < followUntil + item.ms + 1500) ? 1 : 0;
     var ctl = new AbortController(), limit = setTimeout(function () { ctl.abort(); }, HEAR_TIMEOUT_MS), sentGen = gen;
     sending = true;
     fetch("/voice/board/hear?follow=" + follow, {

@@ -52,7 +52,7 @@ export interface Heard {
  * yes: 부름 없이 들린 새 말도 받는다. 사용자 목소리일 때만이다
  * joined: 이미 받은 명령에 이어 붙인 소리다. 통째로 버리지 않고 다른 목소리 문장만 뺀다
  */
-export type Follow = "no" | "yes" | "joined";
+export type Follow = "no" | "yes" | "joined" | "called";
 
 export interface WakeResult {
   wake: boolean;
@@ -70,15 +70,16 @@ export function cleanTranscript(raw: string): string {
 /**
  * 받아 적은 글에서 부름과 명령을 가른다.
  * 명령은 부름 뒤에 온 말만이다. follow 는 직전에 「클로드」만 불러서 부름 없이도 명령으로 받는 경우다.
+ * keepFirst 면 여러 번 불러도 첫 부름 뒤를 모두 명령으로 받는다.
  */
-export function parseWake(text: string, follow = false): WakeResult {
+export function parseWake(text: string, follow = false, keepFirst = follow): WakeResult {
   if (PROMPT_ECHO.test(text)) return { wake: false, command: "" };
   let start = -1;
   let end = -1;
   for (const match of text.matchAll(WAKE)) {
     start = match.index;
     end = match.index + match[0].length;
-    if (follow) break; // 이미 부른 뒤에 이어진 말이다. 중간에 또 불러도 앞말을 버리지 않는다
+    if (keepFirst) break; // 이미 부른 뒤에 이어진 말이다. 중간에 또 불러도 앞말을 버리지 않는다
   }
   const strip = (part: string) => part.replace(WAKE, " ").replace(/\s+/g, " ").replace(EDGE_NOISE, "");
   if (end < 0) {
@@ -194,15 +195,16 @@ export class Hearing {
 
   /** 받아 적은 글에서 부름과 명령을 가르고, 명령이 될 말이면 사용자 목소리인지 본다 */
   private async judge(wav: Buffer, { text, sentences }: { text: string; sentences: Sentence[] }, follow: Follow): Promise<Pick<Heard, "text" | "wake" | "command" | "voice" | "mine">> {
-    const parsed = parseWake(text, follow !== "no");
+    const parse = (said: string) => parseWake(said, follow !== "no", follow === "yes" || follow === "joined");
+    const parsed = parse(text);
     if (!parsed.command) return { text, ...parsed };
     const verdict = await checkVoice(wav, sentences, this.config());
     if (!verdict) return { text, ...parsed };
     const voice = Math.round(verdict.score * 100) / 100;
     // 이름을 부른 말은 목소리로 막지 않는다 (목이 쉬었거나 다른 식구여도 부를 수 있게)
-    if (!verdict.mine) return follow === "yes" && !parsed.wake ? { text, wake: false, command: "", voice, mine: false } : { text, ...parsed, voice, mine: false };
+    if (!verdict.mine) return (follow === "yes" || follow === "called") && !parsed.wake ? { text, wake: false, command: "", voice, mine: false } : { text, ...parsed, voice, mine: false };
     const kept = verdict.kept.length < sentences.length ? cleanTranscript(verdict.kept.map((s) => s.text).join(" ")) : text;
-    const again = parseWake(kept, follow !== "no");
+    const again = parse(kept);
     // 부른 말까지 빠졌으면 잘못 뺀 것이다. 부른 말만 남았으면 「클로드」 뒤에 TV 소리가 붙은 것이라 명령 없이 부르기만 한 것으로 본다
     if (parsed.wake && !again.wake) return { text, ...parsed, voice, mine: verdict.sure };
     return { text: kept, ...again, voice, mine: verdict.sure };
