@@ -4,6 +4,9 @@
  */
 import "../src/env.js";
 import { execSync } from "child_process";
+import { mkdtempSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ThreadChannel } from "discord.js";
 import { loadConfig } from "../src/config.js";
@@ -26,8 +29,9 @@ loadApiKeys();
 const sessions = new SessionManager();
 sessions.setVoiceProfile({
   threadId: THREAD_ID,
+  cwd: mkdtempSync(join(tmpdir(), "voice-sim-")),
   systemPrompt: "Answer in Korean, one short sentence.",
-  model: "claude-sonnet-5-5",
+  model: "claude-sonnet-5-6",
   autoCompactWindow: 200_000,
   createMcpServer: () => new McpServer({ name: "voice", version: "1.0.0" }),
 });

@@ -6,6 +6,7 @@ import { homedir, tmpdir } from "os";
 import { join } from "path";
 import { promisify } from "util";
 import { randomUUID } from "crypto";
+import { ttsViaWorker, warmTtsWorker } from "./ttsWorker.js";
 
 const execFileAsync = promisify(execFile);
 const CLI_TIMEOUT_MS = 30_000;
@@ -24,6 +25,17 @@ async function ttsViaCli(cli: string, text: string, voice: string): Promise<Buff
     return await readFile(out);
   } finally {
     await rm(out, { force: true });
+  }
+}
+
+/** 첫 답도 기다리지 않게 합성기를 미리 띄운다 */
+export function warmUpTTS(): void {
+  const cli = edgeTtsCliPath();
+  if (!cli) return;
+  try {
+    warmTtsWorker(cli);
+  } catch (error) {
+    console.error("TTS warm-up failed:", error instanceof Error ? error.message : error);
   }
 }
 
@@ -86,6 +98,11 @@ export async function generateAudio(
 
   const cli = edgeTtsCliPath();
   if (cli) {
+    try {
+      return await ttsViaWorker(cli, truncatedText, selectedVoice);
+    } catch (error) {
+      console.error("TTS (worker) error:", error instanceof Error ? error.message : error);
+    }
     try {
       return await ttsViaCli(cli, truncatedText, selectedVoice);
     } catch (error) {

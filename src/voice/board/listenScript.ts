@@ -181,7 +181,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     refBus = ctx.createGain();
     src.connect(both, 0, 0); refBus.connect(both, 0, 1); both.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
     nodes = [src, refBus, both, proc, mute];
-    echo = createEcho({ rate: ctx.sampleRate, delay: Number(localStorage.getItem(DELAY_KEY)) || 0, weights: savedFilter(), onDelay: function (d) { localStorage.setItem(DELAY_KEY, String(d)); localStorage.removeItem(FILTER_KEY); } }); // 필터는 그 시간에 맞춰 배운 것이라 함께 버린다
+    echo = createEcho({ rate: ctx.sampleRate, delay: Number(localStorage.getItem(DELAY_KEY)) || 0, weights: savedFilter(), onDelay: function (d, same) { localStorage.setItem(DELAY_KEY, String(d)); if (!same) localStorage.removeItem(FILTER_KEY); } }); // 필터는 그 시간에 맞춰 배운 것이라 함께 버린다. 조금 밀린 것(same)이면 다시 맞춰 쓸 수 있어 둔다
     lastFrameAt = Date.now();
     wakeSound();
     report();
@@ -200,7 +200,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (now < gateUntil || (window.speechSynthesis && speechSynthesis.speaking)) { if (speaking) resetSeg(); return; }
     var own = (source || now < echoUntil) ? cancelEcho(e, x, now) : null, pcm;
     if (own && !own.ready) { if (speaking) resetSeg(); return; } // 스피커 소리를 아직 못 가려낼 때는 듣지 않는다
-    if (own) { pcm = own.pcm; level = loudness(pcm); } else pcm = shrink(x, ctx.sampleRate);
+    if (own) { pcm = own.pcm; level = own.loud; } else pcm = shrink(x, ctx.sampleRate);
     pcm.no = ++chunkNo;
     // 환풍기처럼 한결같은 소음이 깔리면 그 크기를 바로 기준으로 삼는다. 안 그러면 소음 전체를 말로 알고 끝을 못 찾는다
     if (!own) recent.push(level);
@@ -264,7 +264,7 @@ export const LISTEN_SCRIPT = String.raw`// 늘 듣기: 마이크 소리를 말 �
     if (record && now > recordUntil) record = null;
     if (record && record.length / 3 * FRAME / ctx.sampleRate * 1000 < RECORD_MS) record.push(Float32Array.of(frameNo), Float32Array.from(x), Float32Array.from(ref));
     var got = echo.feed(x, ref, steady || floor);
-    return { ready: echo.learned(), pcm: got.pcm, voiced: got.voiced };
+    return { ready: echo.learned(), pcm: got.pcm, loud: got.loud, voiced: got.voiced };
   }
   function loudness(x) { var s = 0, i; for (i = 0; i < x.length; i++) s += x[i] * x[i]; return Math.sqrt(s / (x.length || 1)); }
   function shrink(x, rate) {

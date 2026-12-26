@@ -34,7 +34,7 @@ import { createServer as createHttpsServer } from "https";
 import { existsSync, readFileSync } from "fs";
 import { resolve } from "path";
 import { createHash, randomUUID, timingSafeEqual } from "crypto";
-import { generateAudio, extractTextForTTS } from "../utils/audioGenerator.js";
+import { generateAudio, extractTextForTTS, warmUpTTS } from "../utils/audioGenerator.js";
 import type { VoiceManager } from "./voiceManager.js";
 import { boardKey, boardTalkKey, camViewKey, readWorkBoard, shortcutKey } from "./workBoard.js";
 import type { ShortTitles } from "./shortTitles.js";
@@ -71,7 +71,7 @@ const REPLY_KEEP_MS = 5 * 60_000;
 const FIRST_PIECE_CHARS = 12; // 첫 토막은 짧게 (빨리 읽기 시작하려고)
 const NEXT_PIECE_CHARS = 60;
 const MAX_PIECES = 6;
-const TTS_HEDGE_MS = 1_300; // 소리 만들기는 보통 1초 안팎인데 가끔 3~6초로 늘어진다
+const TTS_HEDGE_MS = 900; // 소리 만들기는 보통 1초 안팎인데 가끔 3~6초로 늘어진다
 
 /** 읽을 글을 문장 단위 토막으로 나눈다. 너무 짧은 문장은 다음 문장과 붙인다 */
 export function splitForSpeech(text: string): string[] {
@@ -119,6 +119,30 @@ export function firstOf(make: () => Promise<Buffer | null>, hedgeMs = TTS_HEDGE_
     timer.unref();
   });
 }
+
+/**
+ * 답을 쓰는 도중에 이미 끝난 문장의 소리부터 만든다. 답이 다 됐을 때 같은 문장이면 그 소리를 쓴다.
+ * 답이 바뀌었으면(도구를 쓰기 전에 한 말 등) 만든 소리는 버려진다.
+ */
+export class EarlySpeech {
+  private readonly made = new Map<string, Promise<Buffer | null>>();
+
+  constructor(private readonly make: (piece: string) => Promise<Buffer | null>) {}
+
+  /** 마지막 토막은 아직 쓰는 중이라 만들지 않는다 */
+  onPartialText = (text: string): void => {
+    splitForSpeech(extractTextForTTS(text)).slice(0, -1).forEach((piece, i) => { this.sound(piece, i); });
+  };
+
+  sound(piece: string, index: number): Promise<Buffer | null> {
+    const known = this.made.get(piece);
+    if (known) return known;
+    const sound = index === 0 ? firstOf(() => this.make(piece)) : this.make(piece).catch(() => null);
+    this.made.set(piece, sound);
+    return sound;
+  }
+}
+
 const MIN_TOKEN_LENGTH = 24;
 const MAX_HEADER_CHARS = 800; // 한글은 URL 인코딩하면 9배로 커진다
 
@@ -169,6 +193,7 @@ export function startVoiceHttp(
     return [];
   }
 
+  warmUpTTS();
   const app = express();
   app.get("/voice/health", (_req, res) => {
     res.json({ ok: true });
@@ -241,8 +266,11 @@ export function startVoiceHttp(
       // 생각하는 동안 이어 한 말이면 하던 답을 그만두고 두 말을 합쳐 답한다
       if (fromBoard && req.body.merge === true) manager.cancel(true);
       const quick = await quickReply(text, fromBoard);
+      const inParts = req.query.parts === "1";
+      const speech = new EarlySpeech(generateAudio);
+      const onPartialText = inParts && !night.status().on ? speech.onPartialText : undefined;
       const result = quick === null
-        ? await manager.ask(text, { cutOff: fromBoard && req.body.cutOff === true })
+        ? await manager.ask(text, { cutOff: fromBoard && req.body.cutOff === true, onPartialText })
         : { reply: quick, timedOut: false, elapsedMs: 0 };
       if ("cancelled" in result && result.cancelled) {
         res.status(409).json({ cancelled: true });
@@ -268,8 +296,8 @@ export function startVoiceHttp(
       const ttsStartedAt = Date.now();
       const spoken = extractTextForTTS(result.reply);
       // 현황판 화면(parts=1)에는 첫 문장 소리부터 주고 나머지는 이어서 가져가게 한다. 긴 답을 통째로 만들면 10초 넘게 조용하다
-      const pieces = req.query.parts === "1" ? splitForSpeech(spoken) : [spoken];
-      const sounds = pieces.map((piece, i) => (i === 0 && req.query.parts === "1" ? firstOf(() => generateAudio(piece)) : generateAudio(piece).catch(() => null)));
+      const pieces = inParts ? splitForSpeech(spoken) : [spoken];
+      const sounds = pieces.map((piece, i) => speech.sound(piece, i));
       const audio = await sounds[0];
       console.log(`[voice] tts first ${Date.now() - ttsStartedAt}ms (${result.reply.length}자, ${pieces.length}토막)`);
       if (!audio) {

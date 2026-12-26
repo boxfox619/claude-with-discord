@@ -83,13 +83,17 @@ export function formatTokensKo(tokens: number): string {
 /** 음성 비서 스레드 하나에만 적용하는 설정 (VoiceManager 가 등록한다) */
 export interface VoiceProfile {
   threadId: string;
+  /** 전역 규칙·스킬·MCP 가 딸려 오지 않는 빈 작업 폴더 */
+  cwd: string;
   systemPrompt: string;
   model: string;
   autoCompactWindow: number;
   createMcpServer: () => McpServer;
+  /** 답을 쓰는 도중의 글. 새 메시지마다 처음부터 쌓인 것을 준다 */
+  onPartialText?: (text: string) => void;
 }
 
-const WARM_KEEP_MS = 10 * 60_000; // 미리 띄운 비서를 이만큼 안 쓰면 치운다
+const WARM_KEEP_MS = 60 * 60_000; // 미리 띄운 비서를 이만큼 안 쓰면 치운다
 const ABORT_WAIT_MS = 10_000;
 const START_WAIT_MS = 60_000; // 첫 턴이 세션을 만들 때까지, 그 사이 온 메시지가 기다리는 시간
 const INTERRUPT_NOTE = "-# 새 말이 들어와 여기서 멈췄습니다.";
@@ -159,15 +163,34 @@ export class SessionManager {
     return session.model ?? (this.isVoiceThread(session.threadId) ? this.voiceProfile?.model : undefined);
   }
 
-  /** subsession 도구에 음성 비서 스레드면 voice 도구를 더한다 */
-  private mcpServersFor(threadId: string, session: SessionInfo) {
-    const servers: Record<string, { type: 'sdk'; name: string; instance: McpServer }> = {
-      subsession: { type: 'sdk', name: 'subsession', instance: createMcpServerForSession(session) },
-    };
-    if (this.voiceProfile && this.isVoiceThread(threadId)) {
-      servers.voice = { type: 'sdk', name: 'voice', instance: this.voiceProfile.createMcpServer() };
+  /** 음성 비서는 voice 도구만, 나머지는 subsession 도구를 쓴다 */
+  private mcpServersFor(threadId: string, session: SessionInfo): Record<string, { type: 'sdk'; name: string; instance: McpServer }> {
+    return this.voiceProfile && this.isVoiceThread(threadId)
+      ? { voice: { type: 'sdk', name: 'voice', instance: this.voiceProfile.createMcpServer() } }
+      : { subsession: { type: 'sdk', name: 'subsession', instance: createMcpServerForSession(session) } };
+  }
+
+  /** 음성 비서는 어디서 말을 걸어도(아이패드·디스코드) 자기 폴더에서 돈다 */
+  private projectPathFor(threadId: string, projectPath: string): string {
+    return this.voiceProfile && this.isVoiceThread(threadId) ? this.voiceProfile.cwd : projectPath;
+  }
+
+  /**
+   * 세션이 무엇을 싣고 뜨는지. 답하는 턴과 요약하는 턴이 같아야 캐시가 이어진다.
+   * 음성 비서는 전역 규칙·스킬·훅·MCP 를 싣지 않는다 (실으면 첫 말부터 5만 7천 토큰, 안 실으면 5천 토큰)
+   */
+  private baseOptions(threadId: string, session: SessionInfo | undefined): Pick<Options, "systemPrompt" | "settingSources" | "strictMcpConfig" | "tools" | "thinking" | "effort"> {
+    if (!this.voiceProfile || !this.isVoiceThread(threadId)) {
+      return { systemPrompt: this.systemPromptFor(session), settingSources: ["user", "project"] };
     }
-    return servers;
+    return {
+      systemPrompt: this.voiceProfile.systemPrompt,
+      settingSources: [],
+      strictMcpConfig: true,
+      tools: ["WebSearch"],
+      // 디스코드에서 노력 수준을 고르면 그것을 따른다 (turnOptions)
+      ...(session?.effort ?? this.pendingEfforts.get(threadId) ? {} : { thinking: { type: "disabled" as const }, effort: "low" as const }),
+    };
   }
 
   /**
@@ -579,10 +602,7 @@ export class SessionManager {
     }
   }
 
-  private systemPromptFor(session: SessionInfo | undefined, threadId?: string) {
-    if (this.voiceProfile && this.isVoiceThread(threadId ?? session?.threadId)) {
-      return { type: "preset" as const, preset: "claude_code" as const, append: this.voiceProfile.systemPrompt };
-    }
+  private systemPromptFor(session: SessionInfo | undefined) {
     return session && isSubsession(session) && session.subsessionSystemPrompt
       ? { type: "preset" as const, preset: "claude_code" as const, append: session.subsessionSystemPrompt }
       : { type: "preset" as const, preset: "claude_code" as const };
@@ -783,14 +803,14 @@ export class SessionManager {
     return {
       cwd: projectPath,
       permissionMode: this.config.permission_mode,
-      systemPrompt: this.systemPromptFor(session, threadId),
-      settingSources: ["user", "project"],
+      ...this.baseOptions(threadId, session),
       maxTurns: this.config.max_turns,
       maxBudgetUsd: this.config.max_budget_usd,
       abortController,
       canUseTool: this.createPermissionHandler(threadId, thread),
       ...(this.guard?.covers(threadId) ? { hooks: this.guardHooks(this.guard, threadId, thread) } : {}),
-      allowedTools: isVoice ? ["mcp__subsession__*", "mcp__voice__*"] : ["mcp__subsession__*"],
+      allowedTools: isVoice ? ["mcp__voice__*", "WebSearch"] : ["mcp__subsession__*"],
+      ...(isVoice ? { includePartialMessages: true } : {}),
       ...(mcpServers ? { mcpServers } : {}),
       env: this.queryEnv(credential, threadId),
       ...(process.env.CLAUDE_CODE_PATH ? { pathToClaudeCodeExecutable: process.env.CLAUDE_CODE_PATH } : {}),
@@ -828,7 +848,8 @@ export class SessionManager {
 
   /** 다음 말을 바로 받을 수 있게 비서를 미리 띄운다. 이미 떠 있으면 그대로 두고 치우는 시각만 미룬다 */
   prewarmVoice(thread: ThreadChannel): void {
-    const session = this.sessions.get(thread.id);
+    // 봇을 다시 띄웠거나 오래 쉬어 치운 대화는 기록에서 되살려, 첫 말도 기다리지 않게 한다
+    const session = this.sessions.get(thread.id) ?? (this.voiceProfile ? this.restoreSession(thread.id, this.voiceProfile.cwd) : undefined);
     if (!this.isVoiceThread(thread.id) || !session?.sessionId || session.isProcessing || session.abortController.signal.aborted) return;
     const credential = pickCredential(true);
     if (!credential || this.shouldCompactBeforeTurn(session)) return;
@@ -908,8 +929,7 @@ export class SessionManager {
         options: {
           cwd: session.projectPath,
           permissionMode: this.config.permission_mode,
-          systemPrompt: this.systemPromptFor(session),
-          settingSources: ["user", "project"],
+          ...this.baseOptions(session.threadId, session),
           maxTurns: 1,
           abortController: session.abortController,
           resume: session.sessionId,
@@ -945,7 +965,8 @@ export class SessionManager {
     // 봇이 재시작된 뒤 아직 메시지가 없던 스레드는 DB 기록으로 세션을 되살린다
     // (채널의 프로젝트 경로가 바뀌었으면 되살리지 않는다 — 다음 메시지가 새 세션으로 시작하게)
     const stored = this.sessions.has(threadId) ? null : this.readStoredSession(threadId);
-    const currentPath = stored ? this.config.channel_project_map[stored.channelId] : undefined;
+    const channelPath = stored ? this.config.channel_project_map[stored.channelId] : undefined;
+    const currentPath = channelPath && this.projectPathFor(threadId, channelPath);
     const session = this.sessions.get(threadId)
       ?? (stored && currentPath ? this.restoreSession(threadId, currentPath) : undefined);
     if (!session?.sessionId) return "압축할 대화가 없습니다.";
@@ -989,6 +1010,13 @@ export class SessionManager {
     keyRetries = 0,
   ): Promise<void> {
     if (this.isShuttingDown) return;
+    // 봇이 막 떠서 음성 비서가 아직 등록되지 않았을 때 음성 스레드에 온 글이 보통 세션으로 시작되면 하던 대화를 잃는다.
+    // 음성 대화는 저장된 폴더가 채널 폴더와 다르다
+    if (!this.voiceProfile && getConfig().voice?.enabled) {
+      const stored = this.readStoredSession(threadId);
+      if (stored && stored.projectPath !== projectPath) await Promise.race([this.voiceReady, sleep(VOICE_READY_WAIT_MS)]);
+    }
+    projectPath = this.projectPathFor(threadId, projectPath);
     const isVoice = this.isVoiceThread(threadId);
     const isRetry = authRetried || keyRetries > 0;
     let session = this.sessions.get(threadId) ?? this.restoreSession(threadId, projectPath);
@@ -1169,7 +1197,7 @@ export class SessionManager {
       const modePrompt = this.getModePrompt(currentMode);
       // 음성 비서는 역할을 시스템 프롬프트로 받으므로 채널 프롬프트를 섞지 않는다
       const channelSystemPrompt = isVoice ? "" : this.config.channel_system_prompts[channelId] ?? "";
-      const globalContext = this.config.global_context ?? "";
+      const globalContext = isVoice ? "" : this.config.global_context ?? "";
 
       // Build final prompt with channel context (only on first message) and mode
       let textPrompt = userMessage;
@@ -1291,10 +1319,20 @@ export class SessionManager {
       }, 8_000);
 
       let lastTextMessage = "";
+      let partialText = "";
 
       try {
         for await (const message of response) {
           if (live) this.noteTiming(timing, message);
+          if (message.type === "stream_event") {
+            if (message.event.type === "message_start") partialText = "";
+            if (message.event.type === "content_block_delta" && message.event.delta.type === "text_delta") {
+              timing.firstAt ??= Date.now();
+              partialText += message.event.delta.text;
+              if (!this.voiceTurnInterrupted) this.voiceProfile?.onPartialText?.(partialText);
+            }
+            continue;
+          }
           if (message.type === "result") live?.end();
           if (message.type === "system" && message.subtype === "init") {
             // 세션을 만들기 전에 멈춘 첫 턴은 읽지 않은 것으로 남긴다
@@ -1384,10 +1422,12 @@ export class SessionManager {
                 console.error('[SessionManager] Failed to save thread info to DB:', err);
               }
 
-              // 메인 세션용 MCP 서버 설정 (parent 도구들)
-              response.setMcpServers(this.mcpServersFor(threadId, sessionInfo)).catch((err) => {
-                console.error(`Failed to set MCP servers for thread ${threadId}:`, err);
-              });
+              // 메인 세션용 MCP 서버 설정 (parent 도구들). 음성은 띄울 때 넣었다
+              if (!live) {
+                response.setMcpServers(this.mcpServersFor(threadId, sessionInfo)).catch((err) => {
+                  console.error(`Failed to set MCP servers for thread ${threadId}:`, err);
+                });
+              }
 
               // Rename thread based on user's first message
               const title = isVoice ? null : generateThreadTitle(userMessage);

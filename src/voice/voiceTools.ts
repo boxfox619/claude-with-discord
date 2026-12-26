@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { VoiceManager } from "./voiceManager.js";
 import type { VoiceTask } from "./taskStore.js";
 import { WORKER_MODEL_ALIASES } from "./workerModel.js";
+import { readSchedule } from "./schedule.js";
 import { readWorkBoard, type BoardItem } from "./workBoard.js";
 
 const SUMMARY_CHARS = 400;
@@ -128,6 +129,13 @@ export function createVoiceMcpServer(manager: VoiceManager): McpServer {
     "The work board shown on the iPad: every Claude session in Discord (not only voice tasks) grouped into decision needed / stopped / running / finished in the last 24h, with a one-line summary and the pending decision. Use this first for any question about what is running, what is waiting for the user, or what finished.",
     {},
     async () => textResult(describeBoard()),
+  );
+
+  tool(
+    "schedule",
+    "The user's calendar for the coming days and open to-dos (read only). Use for questions like what is on today or what is left to do. Adding or changing an entry is dispatched.",
+    {},
+    async () => textResult(await readSchedule()),
   );
 
   tool(

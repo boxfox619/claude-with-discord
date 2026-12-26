@@ -25,7 +25,7 @@ const rms = (x: Float32Array) => Math.sqrt(x.filter((v) => Math.abs(v) > 0.01).r
 const long = load("r16");
 const short = load("s_short");
 
-interface Scene { seconds: number; say: [number, string, number?][]; reply: (text: string, count: number) => Reply | null; check: (e: SimEvent[]) => boolean; learned?: "right" | "wrong"; losesName?: boolean }
+interface Scene { seconds: number; say: [number, string, number?][]; reply: (text: string, count: number) => Reply | null; check: (e: SimEvent[]) => boolean; learned?: "right" | "wrong" | "slipped"; losesName?: boolean }
 const longReply = (afterMs: number): Reply => ({ afterMs, text: LONG_TEXT, pcm: long });
 const shortReply = (afterMs: number): Reply => ({ afterMs, text: SHORT_TEXT, pcm: short });
 const asks = (e: SimEvent[]) => e.filter((x) => x.type.startsWith("ask"));
@@ -37,7 +37,9 @@ const SCENES: Record<string, Scene> = {
   생각중이어말하기: { seconds: 30, say: [[1, "ask"], [9, "more"]], reply: (_, n) => (n === 1 ? longReply(12000) : shortReply(1500)), check: (e) => kinds(e) === "ask,ask+merge" && /결정/.test(asks(e)[1].text) },
   끼어들기: { seconds: 35, say: [[1, "ask"], [19, "cut"]], reply: (_, n) => (n === 1 ? longReply(2500) : shortReply(1500)), check: (e) => kinds(e) === "ask,ask+cutOff" && /날씨/.test(asks(e)[1].text) && has(e, "stop") },
   바로끼어들기: { seconds: 35, say: [[1, "ask"], [12, "cut"]], learned: "right", reply: (_, n) => (n === 1 ? longReply(2500) : shortReply(1500)), check: (e) => kinds(e) === "ask,ask+cutOff" && /날씨/.test(asks(e)[1].text) && has(e, "stop") },
+  재생시각밀리고끼어들기: { seconds: 35, say: [[1, "ask"], [12, "cut"]], learned: "slipped", reply: (_, n) => (n === 1 ? longReply(2500) : shortReply(1500)), check: (e) => kinds(e) === "ask,ask+cutOff" && /날씨/.test(asks(e)[1].text) && has(e, "stop") },
   다시열고혼자읽기: { seconds: 40, say: [[1, "ask"]], learned: "right", reply: () => longReply(3000), check: (e) => kinds(e) === "ask" && !has(e, "stop") },
+  재생시각밀리고혼자읽기: { seconds: 40, say: [[1, "ask"]], learned: "slipped", reply: () => longReply(3000), check: (e) => kinds(e) === "ask" && !has(e, "stop") },
   방이바뀌고혼자읽기: { seconds: 40, say: [[1, "ask"]], learned: "wrong", reply: () => longReply(3000), check: (e) => kinds(e) === "ask" && !has(e, "stop") },
   대화이어가기: { seconds: 40, say: [[1, "ask"], [17, "next"], [30, "end"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask,ask" && /모[레래]/.test(asks(e)[1].text) },
   끝난뒤엔안듣기: { seconds: 40, say: [[1, "ask"], [17, "end"], [26, "next"]], reply: () => shortReply(1500), check: (e) => kinds(e) === "ask" },
@@ -60,8 +62,8 @@ const SCENES: Record<string, Scene> = {
 const quiet = (seconds: number) => Float32Array.from({ length: seconds * RATE }, () => (Math.random() - 0.5) * 2 * NOISE);
 const echoGain = ECHO_RMS / rms(long);
 
-/** 지난번에 답을 한 번 끝까지 읽으며 배워 둔 기기 저장값. wrong 이면 방이 바뀐 것처럼 뒤집는다 */
-async function learnedStorage(kind: "right" | "wrong"): Promise<Map<string, string>> {
+/** 지난번에 답을 한 번 끝까지 읽으며 배워 둔 기기 저장값. wrong 이면 방이 바뀐 것처럼 뒤집고, slipped 면 답을 틀 때 재생 시각이 2.7ms 밀린 것처럼 한다 */
+async function learnedStorage(kind: "right" | "wrong" | "slipped"): Promise<Map<string, string>> {
   const storage = new Map<string, string>();
   const mic = quiet(35);
   addVoice(mic, 1, "ask");
@@ -69,6 +71,7 @@ async function learnedStorage(kind: "right" | "wrong"): Promise<Map<string, stri
   const filter = JSON.parse(storage.get("voiceEchoFilter") ?? "null") as number[] | null;
   if (!filter) throw new Error("배운 필터가 저장되지 않았다");
   if (kind === "wrong") storage.set("voiceEchoFilter", JSON.stringify(filter.map((v) => -v)));
+  if (kind === "slipped") storage.set("voiceEchoDelay", String(Number(storage.get("voiceEchoDelay")) + 43));
   return storage;
 }
 
