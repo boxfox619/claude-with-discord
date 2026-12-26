@@ -283,6 +283,19 @@ export function handleInteractionCreate(_config: AppConfig, sessionManager: Sess
       return;
     }
 
+    // 음성으로 맡긴 작업이 올린 승인 요청
+    if (customId.startsWith("guard:")) {
+      const [, action, id, mark = ""] = customId.split(":");
+      const result = sessionManager.workerGuard?.decide(id, action === "allow", mark) ?? null;
+      if (!result) {
+        await interaction.reply({ content: "*이미 처리됐거나 닫힌 승인 요청입니다.*", ephemeral: true });
+        await interaction.message.edit({ components: [] }).catch(() => {});
+        return;
+      }
+      await interaction.update({ content: `${interaction.message.content}\n${result}`.slice(0, 2000), components: [], allowedMentions: { parse: [] } });
+      return;
+    }
+
     if (customId === "end_session") {
       // Use deferUpdate instead of deferReply to avoid "thinking..." message
       // that can't be deleted after thread is archived

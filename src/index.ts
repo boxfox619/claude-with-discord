@@ -13,6 +13,7 @@ import { VoiceManager } from "./voice/voiceManager.js";
 import { startVoiceHttp } from "./voice/voiceHttp.js";
 import { HomeCam } from "./voice/homeCam.js";
 import { NightMode } from "./voice/nightMode.js";
+import { BoardSound } from "./voice/boardSound.js";
 import { ShortTitles } from "./voice/shortTitles.js";
 import type { Server } from "http";
 import { loadApiKeys, startTokenAutoRefresh, stopTokenAutoRefresh, startBotTokenManager, stopBotTokenManager, startApiKeyMonitor, stopApiKeyMonitor } from "./services/claudeAuth.js";
@@ -96,8 +97,9 @@ client.once("ready", () => {
   const voice = getConfig().voice;
   if (!voice?.enabled) return;
   const nightMode = new NightMode(() => getConfig().voice ?? {});
+  const sound = new BoardSound(nightMode);
   const homeCam = new HomeCam(client, voice.dispatch_channel_id);
-  const manager = new VoiceManager(client, sessionManager, nightMode, homeCam);
+  const manager = new VoiceManager(client, sessionManager, nightMode, homeCam, sound);
   manager
     .start()
     .then(() => {
@@ -111,6 +113,7 @@ client.once("ready", () => {
         guildId,
         board: () => getConfig().voice ?? {},
         titles: new ShortTitles(),
+        sound,
       });
     })
     .catch((err) => console.error("[voice] Failed to start:", err));

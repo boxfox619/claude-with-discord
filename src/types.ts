@@ -121,6 +121,7 @@ export interface PendingPermission {
   toolName: string;
   input: Record<string, unknown>;
   toolUseId: string;
+  askedAt: number;
   suggestions?: PermissionUpdate[];
   resolve: (result: PermissionResult) => void;
   // For AskUserQuestion

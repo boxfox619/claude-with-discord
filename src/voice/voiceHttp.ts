@@ -11,7 +11,7 @@
  * POST /voice/board/hear?follow=0|1|2|3  현황판이 자른 말소리 조각(16kHz 모노 WAV)을 받아 적는다 → {"heard", "wake", "command", "mine"}
  *   follow 1 은 부름 없이 들린 새 말(사용자 목소리만 받는다), 2 는 이미 받은 명령에 이어 붙인 소리,
  *   3 은 부르기만 한 조각에 이어 붙인 소리(이름이 들리면 0, 놓쳤으면 1 처럼 받는다)
- * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀어 볼 점검 소리가 있는지)
+ * POST /voice/board/status  현황판이 듣기 상태를 알린다 → {"build", "test"} (화면이 바뀌었는지, 틀 소리가 있는지)
  * GET /voice/board/test.mp3  점검 소리 (아이패드 스피커로 틀어 마이크로 다시 듣게 한다)
  * POST /voice/board/away {"on": false}  화면의 「집에 왔어요」 (Bearer <명령 열쇠>. 끄기만 된다)
  * POST /voice/board/cam?kind=frame|snap|clip  외출 모드 중 지금 화면과 움직임 사진·영상 (Bearer <명령 열쇠>, 본문은 파일 그대로)
@@ -45,6 +45,7 @@ import { Hearing, isUsableWav } from "./hear.js";
 import { parseNightCommand, type NightMode } from "./nightMode.js";
 import { isEndCommand, parseViewCommand } from "./boardCommands.js";
 import type { VoiceConfig } from "../types.js";
+import { BoardSound } from "./boardSound.js";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3858;
@@ -55,7 +56,6 @@ const SHORTCUTS: Record<string, string> = { "leave.shortcut": "집 나갈 때", 
 const CAM_EVENTS: readonly CamEvent[] = ["frame", "snap", "clip"];
 const MAX_CAM_UPLOAD = "50mb"; // 사파리가 영상 비트레이트를 무시할 때가 있다. 큰 파일은 Mac 에만 남긴다
 const MAX_HEAR_UPLOAD = "2mb"; // 이어 붙인 명령은 길어야 50초(약 1.6MB)
-const TEST_SOUND_MS = 30_000; // 점검 소리는 만든 뒤 이 시간 안에 화면이 가져가야 튼다
 const MAX_TEST_CHARS = 200;
 const MAX_TEST_PARTS = 4;
 const MAX_TEST_UPLOAD = "4mb";
@@ -177,6 +177,8 @@ interface VoiceHttpOptions {
   port?: number;
   httpsPort?: number;
   guildId?: string;
+  /** 봇의 다른 곳(승인 대기 알림)에서도 틀 수 있게 함께 쓴다 */
+  sound?: BoardSound;
 }
 
 export function startVoiceHttp(
@@ -454,11 +456,10 @@ export function startVoiceHttp(
   });
 
   const hearing = new Hearing(() => options.board?.() ?? {});
-  let testSound: { id: number; parts: Buffer[]; volume: number; force: boolean; record?: boolean } | null = null;
+  const sound = options.sound ?? new BoardSound(night);
   // 점검을 시켰을 때만 받는 소리. 디스크에 남기지 않는다
   let echoRecord: Buffer | null = null;
   let recordUntil = 0;
-  const playableTest = () => (testSound && Date.now() - testSound.id < TEST_SOUND_MS && (testSound.force || !night.status().on) ? testSound : null);
   app.post(
     "/voice/board/hear",
     requireTalkKey,
@@ -497,7 +498,7 @@ export function startVoiceHttp(
   );
   app.post("/voice/board/status", requireTalkKey, express.json({ limit: "5kb" }), (req, res) => {
     if (req.body && typeof req.body === "object" && !Array.isArray(req.body)) hearing.report(req.body);
-    const test = playableTest();
+    const test = sound.current();
     const base = { build: BOARD_BUILD, night: night.status() };
     res.json(test ? { ...base, test: test.id, parts: test.parts.length, volume: test.volume, record: test.record === true } : { ...base, test: 0 });
   });
@@ -515,7 +516,7 @@ export function startVoiceHttp(
     res.json({ ok: true });
   });
   app.get("/voice/board/test.mp3", requireTalkKey, (req, res) => {
-    const part = playableTest()?.parts[Number(req.query.part) || 0];
+    const part = sound.current()?.parts[Number(req.query.part) || 0];
     if (!part) {
       res.status(404).json({ error: "not found" });
       return;
@@ -559,8 +560,7 @@ export function startVoiceHttp(
           res.status(503).json({ error: "소리를 만들지 못했습니다" });
           return;
         }
-        testSound = { id: Date.now(), parts: parts as Buffer[], volume, force: req.query.force === "1" };
-        res.json({ test: testSound.id });
+        res.json({ test: sound.play(parts as Buffer[], { volume, force: req.query.force === "1" }) });
       })
       .catch((err) => {
         console.error("[voice] test sound failed:", err instanceof Error ? err.message : err);
@@ -578,8 +578,7 @@ export function startVoiceHttp(
     const record = req.query.record === "1";
     recordUntil = record ? Date.now() + RECORD_WINDOW_MS : 0;
     echoRecord = null;
-    testSound = { id: Date.now(), parts: [req.body], volume, force: req.query.force === "1", record };
-    res.json({ test: testSound.id });
+    res.json({ test: sound.play([req.body], { volume, force: req.query.force === "1", record }) });
   });
   app.get("/voice/hearing/echo-record", (_req, res) => {
     if (!echoRecord) {

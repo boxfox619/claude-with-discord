@@ -68,11 +68,18 @@ function readJson<T>(path: string): T | null {
 // board.py 는 파일을 비운 뒤 다시 쓰므로 그 사이에 읽으면 깨진다. 그때는 마지막으로 읽은 것을 쓴다
 let lastThreads: Record<string, BoardThread> | null = null;
 
+/** 봇이 지금 알고 있는 승인 대기. 상태 파일은 몇 분 늦고 멈춘 까닭을 모르므로 덮어쓴다 */
+let waitingSource: () => Map<string, string> = () => new Map();
+export function setWaitingSource(source: () => Map<string, string>): void {
+  waitingSource = source;
+}
+
 export function readWorkBoard(guildId?: string, now = Date.now()): { items: BoardItem[]; updatedAt: number } | null {
   const state = readJson<{ threads?: Record<string, BoardThread> }>(BOARD_STATE);
   if (state?.threads) lastThreads = state.threads;
   const threads = lastThreads;
   if (!threads) return null;
+  const waiting = waitingSource();
   const voice = readJson<{ voiceThreadId?: string; tasks?: { threadId?: string; title?: string }[] }>(VOICE_TASKS);
   const voiceThread = voice?.voiceThreadId;
   const voiceTasks = new Map((voice?.tasks ?? []).map((t) => [t.threadId, t.title?.trim()]));
@@ -99,6 +106,13 @@ export function readWorkBoard(guildId?: string, now = Date.now()): { items: Boar
       voice: voiceTasks.has(threadId),
       url: guildId ? `https://discord.com/channels/${guildId}/${threadId}` : undefined,
     });
+  }
+  for (const [threadId, decision] of waiting) {
+    const known = items.find((i) => i.threadId === threadId);
+    if (known) Object.assign(known, { group: "decision", guess: false, decision, doneAt: now });
+    else if (threadId !== voiceThread) {
+      items.push({ threadId, group: "decision", guess: false, title: voiceTasks.get(threadId) || (threads[threadId]?.title ?? "").trim() || "(제목 없음)", line: threads[threadId]?.line ?? "", decision, at: "", doneAt: now, voice: voiceTasks.has(threadId), url: guildId ? `https://discord.com/channels/${guildId}/${threadId}` : undefined });
+    }
   }
   // 같은 묶음 안에서는 최근 것이 위로. 끝남·결정 필요는 끝난 시각, 진행 중·중단은 만든 순서(스레드 id)
   // (board.py 는 다시 진행 중이 돼도 done_ts 를 지우지 않는다)
