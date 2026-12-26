@@ -36,6 +36,10 @@ export function createDiscordClient(_config?: AppConfig): { client: Client; sess
     sessionManager.resumeInterruptedSessions().catch((err) => {
       console.error("Failed to resume interrupted sessions:", err);
     });
+    // 안전 재시작을 기다리며 모아 두었던 메시지를 이어서 처리
+    sessionManager.replayHeldTurns().catch((err) => {
+      console.error("Failed to replay held messages:", err);
+    });
 
     // Start usage updater for the special channel
     startUsageUpdater(client, sessionManager);

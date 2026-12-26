@@ -270,12 +270,12 @@ export function handleMessageCreate(_config: AppConfig, sessionManager: SessionM
     // Handle deploy/restart commands for this bot
     const reloadCommands = ["!reload", "!restart", "!deploy", "재시작", "리로드"];
     if (reloadCommands.includes(content.toLowerCase())) {
-      await message.reply("🔄 Deploying...");
+      await message.reply("🔄 빌드한 뒤, 진행 중인 작업이 모두 끝나면 재시작합니다.");
       exec("/Volumes/T7/projects/claude-with-discord/scripts/deploy.sh", (error, stdout, stderr) => {
         if (error) {
           thread.send(`❌ Deploy failed:\n\`\`\`\n${stderr || error.message}\n\`\`\``);
         } else {
-          thread.send(`✅ Deploy successful:\n\`\`\`\n${stdout}\n\`\`\``);
+          thread.send(`✅ 빌드 완료, 재시작 예약:\n\`\`\`\n${stdout.slice(-1500)}\n\`\`\``);
         }
       });
       return;

@@ -187,7 +187,7 @@ pm2 start ecosystem.config.cjs
 pm2 logs claude-discord
 
 # Restart
-pm2 reload claude-discord
+scripts/safe-restart.sh   # restart after running sessions finish (do not use pm2 restart/reload)
 ```
 
 ## Usage
@@ -241,7 +241,7 @@ Ensure the bot has these permissions:
 git pull
 npm install
 npm run build
-pm2 reload claude-discord  # if using PM2
+scripts/safe-restart.sh  # restarts after running sessions finish (never pm2 restart/reload directly)
 ```
 
 ## Security Recommendations

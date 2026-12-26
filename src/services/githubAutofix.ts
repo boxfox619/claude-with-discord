@@ -269,6 +269,8 @@ class GithubAutofixWatcher {
     try {
       const cfg = this.cfg;
       if (!cfg?.enabled) return;
+      // 안전 재시작을 기다리는 중에는 새 작업을 시작하지 않는다 (재시작 뒤 다음 확인 때 시작한다)
+      if (this.sessionManager.isRestartPending) return;
       await this.loadTokens();
       const label = cfg.label ?? "claude-fix";
       const allowed = new Set((cfg.allowed_logins ?? this.tokens.map((t) => t.login)).map((l) => l.toLowerCase()));
