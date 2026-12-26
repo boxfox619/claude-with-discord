@@ -44,10 +44,11 @@ done
 pm2_state() {
   pm2 jlist 2>/dev/null | python3 -c '
 import json, sys
+import re
 raw = sys.stdin.read()
-i = raw.find("[")  # pm2 가 JSON 앞에 경고 글을 붙이는 때가 있다
+m = re.search(r"^\[\s*(\{|\])", raw, re.M)  # pm2 가 JSON 앞에 [PM2] 경고 줄을 붙이는 때가 있다
 try:
-    apps = json.loads(raw[i:]) if i >= 0 else None
+    apps = json.loads(raw[m.start():]) if m else None
 except Exception:
     apps = None
 if not isinstance(apps, list):

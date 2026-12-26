@@ -490,15 +490,15 @@ export class SessionManager {
   async replayHeldTurns(): Promise<void> {
     if (!this.client) return;
     const routes = takeHeldRoutes(dataDir());
+    // 파일을 지운 순간부터 진행 중으로 센다. 기동 직후 또 재시작돼도 다시 저장된다
+    for (const [threadId, route] of Object.entries(routes)) this.pendingReplays.set(threadId, route);
     let i = 0;
     for (const [threadId, route] of Object.entries(routes)) {
-      if (peekUnread(threadId).length === 0) continue;
+      if (peekUnread(threadId).length === 0) { this.pendingReplays.delete(threadId); continue; }
       const channel = await this.client.channels.fetch(threadId).catch(() => null);
-      if (!channel || !("send" in channel)) continue;
+      if (!channel || !("send" in channel)) { this.pendingReplays.delete(threadId); continue; }
       const thread = channel as ThreadChannel;
       i++;
-      // 다시 보내기 전에 또 재시작 요청이 와도 잃지 않게 진행 중으로 세고, 봇이 꺼지면 다시 저장한다
-      this.pendingReplays.set(threadId, route);
       setTimeout(() => {
         if (this.isShuttingDown || !this.pendingReplays.delete(threadId)) return;
         // 기다리는 사이 사용자가 새 메시지를 보냈으면 그 턴이 이미 함께 전했다
@@ -1156,11 +1156,18 @@ export class SessionManager {
 
     // 안전 재시작을 기다리는 중이면 새 턴을 시작하지 않고 모아 둔다. 돌던 턴의 대기열·하위 세션·음성 비서는 그대로 돈다
     // 사진이 붙은 메시지(재시작을 넘기면 사진을 잃는다)와 하위 세션이 부모에게 보낸 메시지(하위 세션이 답을 기다린다)도 모으지 않는다
+    const isInternalNotice = userMessage === RESTART_CONTINUE_PROMPT || userMessage === KEY_SWITCH_CONTINUE_PROMPT || userMessage === HELD_CONTINUE_PROMPT;
     if (this.restartDrain?.isHolding && !isRetry && !isVoice && !(session && isSubsession(session))
-      && !session?.isProcessing && !this.startingTurns.has(threadId)
+      && !session?.isProcessing && !this.startingTurns.has(threadId) && !isInternalNotice
       && images.length === 0 && pendingImages.length === 0 && !userMessage.startsWith(AGENT_MESSAGE_PREFIX)) {
       this.holdTurn(threadId, { channelId, projectPath, thread, userMessage, images, pendingImages, audioTranscriptions, userDiscordMessage });
       return;
+    }
+    // 모아 둔 글이 있는 스레드에 모으지 않는 메시지(사진 등)가 오면, 모아 둔 글을 먼저 읽게 이번 턴 앞에 붙인다
+    const earlier = this.heldTurns.get(threadId);
+    if (earlier && !isRetry) {
+      this.heldTurns.delete(threadId);
+      addUnread(threadId, earlier.map((t) => this.asText(t)));
     }
 
     // 첫 턴이 아직 세션을 만드는 중이면 기다렸다가 그 대기열에 넣는다 (바로 보내면 세션이 둘로 갈라진다)

@@ -12,7 +12,8 @@ for _ in $(seq 1 120); do
   if mkdir "$LOCK" 2>/dev/null; then echo $$ > "$LOCK/pid"; GOT=1; break; fi
   # 잠근 프로세스가 죽었으면(강제 종료 등) 잠금을 가져온다
   owner=$(cat "$LOCK/pid" 2>/dev/null || true)
-  if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then rm -rf "$LOCK"; continue; fi
+  # mv 는 한 프로세스만 성공하므로 둘이 동시에 가져가지 않는다
+  if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null && mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null; then rm -rf "$LOCK.stale.$$"; continue; fi
   sleep 5
 done
 [ -n "$GOT" ] || { echo "다른 빌드가 10분 넘게 잠금을 쥐고 있습니다 ($LOCK)." >&2; exit 1; }
