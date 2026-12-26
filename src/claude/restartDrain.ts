@@ -55,7 +55,8 @@ export class RestartDrain {
 
   /** 새 턴을 시작하지 않고 모아 두는 중인지 */
   get isHolding(): boolean {
-    return this.pending !== null && !this.fired && !this.holdEnded && this.now() < this.pending.holdUntil;
+    // 시간이 지났는지는 check() 가 본다. 여기서 시간만 보면 풀기 전에 온 새 메시지가 모아 둔 것보다 먼저 처리된다
+    return this.pending !== null && !this.fired && !this.holdEnded;
   }
 
   /** 재시작 요청. 이미 예약돼 있으면 모아 두기 시간을 늘리지 않고 요청자만 더한다 */

@@ -235,7 +235,16 @@ export function handleMessageCreate(_config: AppConfig, sessionManager: SessionM
     }
 
     const content = message.content.trim();
-    const { images, pendingImages, audioTranscriptions } = await extractMedia(message);
+    // 사진·음성을 받는 동안 안전 재시작이 끼어들어 이 메시지를 잃지 않게 진행 중으로 센다.
+    // 받은 뒤 sendMessage 까지는 기다리는 곳이 없어 그 호출이 곧바로 이어서 센다
+    const received = sessionManager.trackIncoming();
+    let media: Awaited<ReturnType<typeof extractMedia>>;
+    try {
+      media = await extractMedia(message);
+    } finally {
+      received();
+    }
+    const { images, pendingImages, audioTranscriptions } = media;
 
     // Need either text, images, or audio
     if (!content && images.length === 0 && audioTranscriptions.length === 0) return;

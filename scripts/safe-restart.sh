@@ -40,14 +40,39 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-pm2_pid() {
+# "<상태> <pid>" 를 낸다. 앱이 없으면 "missing 0", pm2 출력을 못 읽으면 "error 0"
+pm2_state() {
   pm2 jlist 2>/dev/null | python3 -c '
 import json, sys
-for p in json.load(sys.stdin):
-    if p.get("name") == sys.argv[1] and p.get("pm2_env", {}).get("status") == "online":
-        print(p.get("pid") or 0); break
+raw = sys.stdin.read()
+i = raw.find("[")  # pm2 가 JSON 앞에 경고 글을 붙이는 때가 있다
+try:
+    apps = json.loads(raw[i:]) if i >= 0 else None
+except Exception:
+    apps = None
+if not isinstance(apps, list):
+    print("error 0"); sys.exit(0)
+for p in apps:
+    if p.get("name") == sys.argv[1]:
+        print(p.get("pm2_env", {}).get("status", "unknown").replace(" ", "-"), p.get("pid") or 0); break
 else:
-    print(0)' "$APP_NAME" 2>/dev/null || echo 0
+    print("missing 0")' "$APP_NAME" 2>/dev/null || echo "error 0"
+}
+
+# 떠 있는 봇의 pid. 다시 뜨는 중이면 최대 2분 기다린다. 꺼져 있으면 0, pm2 를 못 읽으면 실패로 끝낸다
+pm2_pid() {
+  local state pid
+  for _ in $(seq 1 40); do
+    read -r state pid <<<"$(pm2_state)"
+    case "$state" in
+      online) echo "$pid"; return 0 ;;
+      stopped|errored|missing) echo 0; return 0 ;;
+      error) echo "pm2 상태를 읽지 못했습니다. 재시작하지 않고 끝냅니다." >&2; return 1 ;;
+      *) sleep 3 ;;  # launching, waiting-restart, stopping
+    esac
+  done
+  echo "[$APP_NAME] 2분이 지나도 상태가 $state 입니다. 재시작하지 않고 끝냅니다." >&2
+  return 1
 }
 
 status_field() {
@@ -62,7 +87,7 @@ print(" ".join(map(str, v)) if isinstance(v, list) else ("" if v is None else v)
 }
 
 show_status() {
-  local pid; pid=$(pm2_pid)
+  local pid; pid=$(pm2_pid) || return 1
   if [ "$pid" = "0" ]; then echo "[$APP_NAME] 꺼져 있음"; return; fi
   if [ "$(status_field pid)" != "$pid" ]; then echo "[$APP_NAME] pid $pid (안전 재시작을 모르는 옛 버전이거나 상태 파일 없음)"; return; fi
   echo "[$APP_NAME] pid $pid, 상태: $(status_field state)"
@@ -75,7 +100,7 @@ show_status() {
 
 if [ "$MODE" = "status" ]; then show_status; exit 0; fi
 
-PID=$(pm2_pid)
+PID=$(pm2_pid) || exit 1
 
 if [ "$MODE" = "now" ]; then
   echo "[$APP_NAME] 돌던 세션을 끊고 바로 재시작합니다 (끊긴 세션은 재시작 뒤 자동으로 이어집니다)."
@@ -117,7 +142,7 @@ sleep 1.5
 if [ "$MODE" = "cancel" ]; then echo "[$APP_NAME] 재시작 예약을 취소했습니다."; show_status; exit 0; fi
 
 STATE=$(status_field state)
-if [ "$STATE" = "restarting" ] || [ "$(pm2_pid)" != "$PID" ]; then
+if [ "$STATE" = "restarting" ] || [ "$(pm2_pid 2>/dev/null || echo 0)" != "$PID" ]; then
   echo "[$APP_NAME] 진행 중인 턴이 없어 바로 재시작합니다."
 else
   echo "[$APP_NAME] 재시작을 예약했습니다. 진행 중인 턴이 모두 끝나면 재시작합니다."
@@ -133,7 +158,7 @@ fi
 
 START=$(date +%s)
 while :; do
-  NEW=$(pm2_pid)
+  NEW=$(pm2_pid 2>/dev/null || echo 0)
   if [ "$NEW" != "0" ] && [ "$NEW" != "$PID" ] && [ "$(status_field pid)" = "$NEW" ]; then
     echo "[$APP_NAME] 재시작 완료 (pid $PID → $NEW)"
     exit 0
