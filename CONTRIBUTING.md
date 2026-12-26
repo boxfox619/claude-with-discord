@@ -35,6 +35,14 @@ Please be respectful and constructive in all interactions. We welcome contributo
 6. Push to your fork: `git push origin feature/your-feature-name`
 7. Open a Pull Request
 
+## Restarting the live bot
+
+- Restart the live bot only with `scripts/safe-restart.sh` (or `scripts/deploy.sh`, which builds first). It waits until every running turn has finished, holds new messages meanwhile, and replays them right after the restart, so no session is cut off.
+- Never run `pm2 restart/reload/stop/delete claude-discord` (or `pm2 restart all`, `pm2 kill`) directly. A PreToolUse hook in `~/.claude` on the bot machine blocks these for Claude sessions.
+- `scripts/safe-restart.sh --status` shows what it is waiting for; `--now` cuts running sessions and is only for a hung bot.
+- Try changes in a simulator or dev instance (`scripts/voice-dev.ts`, `scripts/*-sim.ts`) instead of restarting the live bot repeatedly.
+- 재시작은 `scripts/safe-restart.sh` 로만 한다(진행 중인 턴이 끝난 뒤 재시작, 새 메시지는 모아 두었다가 재시작 직후 처리).
+
 ## Development Setup
 
 1. Clone your fork:

@@ -1,5 +1,6 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { execSync } from "node:child_process";
+import { join } from "node:path";
 import type { CanUseTool, HookInput, HookJSONOutput, Options, PermissionResult, Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { type Client, type Message, type ThreadChannel } from "discord.js";
 import type {
@@ -28,7 +29,8 @@ import { createEndSessionButton } from "../discord/components/endSessionButton.j
 import { getMessageStore, type StoredThreadSession } from "../db/messageStore.js";
 import { claimAutoResume, RESTART_CONTINUE_PROMPT, RESUMING_NOTICE, RESUME_STAGGER_MS, VOICE_READY_WAIT_MS, sleep } from "./autoResume.js";
 import { LiveTurn, toUserMessage } from "./liveTurn.js";
-import { addUnread, takeUnread } from "./unreadMessages.js";
+import { addUnread, peekUnread, takeUnread } from "./unreadMessages.js";
+import { RestartDrain, HELD_CONTINUE_PROMPT, HOLD_NOTICE, saveHeldRoutes, takeHeldRoutes, type HeldRoute, type RestartRequest } from "./restartDrain.js";
 import type { WorkerGuard } from "./workerGuard/port.js";
 import { createModeSelect, getModeDescription } from "../discord/components/modeButtons.js";
 import { createPermissionButtons, formatPermissionRequest, isAskUserQuestion } from "../discord/components/permissionButtons.js";
@@ -108,6 +110,22 @@ interface TurnTiming {
   tools: string[];
 }
 
+/** 안전 재시작을 기다리느라 시작하지 않고 모아 둔 메시지 */
+interface HeldTurn {
+  channelId: string;
+  projectPath: string;
+  thread: ThreadChannel;
+  userMessage: string;
+  images: ImageContent[];
+  pendingImages: PendingImage[];
+  audioTranscriptions: AudioTranscription[];
+  userDiscordMessage?: Message;
+}
+
+const dataDir = () => join(process.cwd(), "data");
+/** 하위 세션이 부모 세션에 보내는 메시지의 머리 */
+const AGENT_MESSAGE_PREFIX = "[에이전트 메시지:";
+
 export type MessageCallback = (threadId: string, role: 'user' | 'assistant' | 'system', content: string, cost?: number) => void;
 
 export class SessionManager {
@@ -131,6 +149,11 @@ export class SessionManager {
   private readonly unreadTurns = new Set<{ threadId: string; texts: string[] }>();
   private readonly closeCounts = new Map<string, number>(); // 사용자가 세션을 닫은 횟수
   private readonly closedTurns = new WeakSet<AbortSignal>(); // 사용자가 닫은 세션의 턴. 못 읽은 글을 남기지 않는다
+  private restartDrain: RestartDrain | null = null;
+  private readonly heldTurns = new Map<string, HeldTurn[]>(); // 안전 재시작을 기다리는 동안 온 새 턴
+  private readonly pendingReplays = new Map<string, HeldRoute>(); // 재시작 직후 아직 다시 보내지 않은 모아 둔 메시지
+  private activeCalls = 0; // 진행 중인 sendMessage 호출 (턴 시작 전 준비 중인 것까지)
+  private receiving = 0; // 첨부를 받는 중이라 아직 sendMessage 에 오지 않은 메시지
 
   private resolveVoiceReady: () => void = () => {};
   /** 음성 비서가 자기 스레드를 등록하면 풀린다 (재개 때 음성 스레드를 가려내려고 기다린다) */
@@ -390,6 +413,103 @@ export class SessionManager {
     return Boolean(this.sessions.get(threadId)?.isProcessing) || this.startingTurns.has(threadId);
   }
 
+  // ───────────── 안전 재시작 (scripts/safe-restart.sh) ─────────────
+
+  /** 돌던 턴이 모두 끝나면 onReady 로 봇을 내린다. index.ts 가 기동 때 한 번 부른다 */
+  setupSafeRestart(onReady: () => void): void {
+    this.restartDrain = new RestartDrain({
+      busyThreads: () => this.busyThreads(),
+      heldCount: () => [...this.heldTurns.values()].reduce((n, list) => n + list.length, 0),
+      onReady,
+      onHoldEnded: () => this.releaseHeldTurns(),
+    }, dataDir());
+    this.restartDrain.writeStatus();
+  }
+
+  requestSafeRestart(req: RestartRequest): void {
+    this.restartDrain?.request(req);
+  }
+
+  cancelSafeRestart(): boolean {
+    return this.restartDrain?.cancel() ?? false;
+  }
+
+  /** 재시작이 예약돼 있다. 새 자동 작업(이슈 자동 수정 등)은 재시작 뒤로 미룬다 */
+  get isRestartPending(): boolean {
+    return this.restartDrain?.isPending ?? false;
+  }
+
+  /** 첨부를 받는 동안도 재시작하지 않게 messageCreate 가 감싼다. 돌려준 함수를 꼭 부른다 */
+  trackIncoming(): () => void {
+    this.receiving++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.receiving--;
+    };
+  }
+
+  /** 턴이 돌고 있거나 시작 준비 중인 것. 하나라도 있으면 안전 재시작은 기다린다 */
+  private busyThreads(): string[] {
+    const busy = new Set(this.startingTurns.keys());
+    for (const [threadId, session] of this.sessions) if (session.isProcessing) busy.add(threadId);
+    for (const threadId of this.pendingReplays.keys()) busy.add(threadId);
+    const list = [...busy];
+    // 스레드를 모르는 준비 단계(첨부 받기, 턴을 만들기 전의 sendMessage)는 개수로 남긴다
+    if (this.receiving > 0) list.push(`receiving:${this.receiving}`);
+    if (this.activeCalls > busy.size) list.push(`preparing:${this.activeCalls - busy.size}`);
+    return list;
+  }
+
+  private holdTurn(threadId: string, turn: HeldTurn): void {
+    const list = this.heldTurns.get(threadId) ?? [];
+    list.push(turn);
+    this.heldTurns.set(threadId, list);
+    this.setReaction(turn.userDiscordMessage, "⏳");
+    if (list.length === 1) turn.thread.send(HOLD_NOTICE).catch(() => {});
+    this.restartDrain?.check();
+  }
+
+  /** 모아 두기 시간이 끝났거나 재시작을 취소했다. 모아 둔 메시지를 처리한다 */
+  private releaseHeldTurns(): void {
+    const all = [...this.heldTurns.entries()];
+    this.heldTurns.clear();
+    for (const [threadId, list] of all) {
+      const last = list[list.length - 1];
+      // 앞의 것은 글로 남겨 마지막 메시지와 함께 전한다 (sendMessage 가 unread 를 앞에 붙인다).
+      // 바로 부른다: sendMessage 는 부르는 즉시 진행 중으로 세므로 그 사이 재시작되어 사라지지 않는다
+      addUnread(threadId, list.slice(0, -1).map((t) => this.asText(t)));
+      this.sendMessage(threadId, last.channelId, last.projectPath, last.userMessage, last.thread,
+        last.images, last.pendingImages, last.audioTranscriptions, last.userDiscordMessage)
+        .catch((err) => console.error(`[safe-restart] Failed to release held turn for ${threadId}:`, err));
+    }
+  }
+
+  /** 기동 직후: 지난 재시작 때 모아 두었던 메시지를 이어서 처리한다 */
+  async replayHeldTurns(): Promise<void> {
+    if (!this.client) return;
+    const routes = takeHeldRoutes(dataDir());
+    // 파일을 지운 순간부터 진행 중으로 센다. 기동 직후 또 재시작돼도 다시 저장된다
+    for (const [threadId, route] of Object.entries(routes)) this.pendingReplays.set(threadId, route);
+    let i = 0;
+    for (const [threadId, route] of Object.entries(routes)) {
+      if (peekUnread(threadId).length === 0) { this.pendingReplays.delete(threadId); continue; }
+      const channel = await this.client.channels.fetch(threadId).catch(() => null);
+      if (!channel || !("send" in channel)) { this.pendingReplays.delete(threadId); continue; }
+      const thread = channel as ThreadChannel;
+      i++;
+      setTimeout(() => {
+        if (this.isShuttingDown || !this.pendingReplays.delete(threadId)) return;
+        // 기다리는 사이 사용자가 새 메시지를 보냈으면 그 턴이 이미 함께 전했다
+        if (peekUnread(threadId).length === 0 || this.isBusy(threadId)) return;
+        this.sendMessage(threadId, route.channelId, route.projectPath, HELD_CONTINUE_PROMPT, thread)
+          .catch((err) => console.error(`[safe-restart] Failed to replay held turn for ${threadId}:`, err));
+      }, i * RESUME_STAGGER_MS);
+    }
+    if (i > 0) console.log(`[safe-restart] replaying held messages in ${i} thread(s)`);
+  }
+
   /** 사용자가 세션을 닫았다. 기록과 함께 남은 글·승인 요청도 버린다 */
   private closeSession(threadId: string): void {
     for (const turn of [this.sessions.get(threadId)?.abortController, this.startingTurns.get(threadId)]) {
@@ -616,6 +736,8 @@ export class SessionManager {
     return {
       ...(credentialEnv(credential) ?? process.env),
       CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window),
+      // 봇이 띄운 세션이라는 표시. scripts/safe-restart.sh 가 자기 턴을 기다리다 막히지 않게 본다
+      ...(threadId ? { CLAUDE_DISCORD_THREAD_ID: threadId } : {}),
     };
   }
 
@@ -996,7 +1118,17 @@ export class SessionManager {
    * Send a message to the Claude Code session for this thread.
    * Creates a new session on first message, resumes on subsequent ones.
    */
-  async sendMessage(
+  async sendMessage(...args: Parameters<SessionManager["runSendMessage"]>): Promise<void> {
+    // 턴을 만들기 전의 준비(인증 확인 등) 동안에도 안전 재시작이 기다리도록 센다
+    this.activeCalls++;
+    try {
+      await this.runSendMessage(...args);
+    } finally {
+      this.activeCalls--;
+    }
+  }
+
+  private async runSendMessage(
     threadId: string,
     channelId: string,
     projectPath: string,
@@ -1021,6 +1153,22 @@ export class SessionManager {
     const isRetry = authRetried || keyRetries > 0;
     let session = this.sessions.get(threadId) ?? this.restoreSession(threadId, projectPath);
     if (userDiscordMessage && !isRetry) this.guard?.userSpoke(threadId);
+
+    // 안전 재시작을 기다리는 중이면 새 턴을 시작하지 않고 모아 둔다. 돌던 턴의 대기열·하위 세션·음성 비서는 그대로 돈다
+    // 사진이 붙은 메시지(재시작을 넘기면 사진을 잃는다)와 하위 세션이 부모에게 보낸 메시지(하위 세션이 답을 기다린다)도 모으지 않는다
+    const isInternalNotice = userMessage === RESTART_CONTINUE_PROMPT || userMessage === KEY_SWITCH_CONTINUE_PROMPT || userMessage === HELD_CONTINUE_PROMPT;
+    if (this.restartDrain?.isHolding && !isRetry && !isVoice && !(session && isSubsession(session))
+      && !session?.isProcessing && !this.startingTurns.has(threadId) && !isInternalNotice
+      && images.length === 0 && pendingImages.length === 0 && !userMessage.startsWith(AGENT_MESSAGE_PREFIX)) {
+      this.holdTurn(threadId, { channelId, projectPath, thread, userMessage, images, pendingImages, audioTranscriptions, userDiscordMessage });
+      return;
+    }
+    // 모아 둔 글이 있는 스레드에 모으지 않는 메시지(사진 등)가 오면, 모아 둔 글을 먼저 읽게 이번 턴 앞에 붙인다
+    const earlier = this.heldTurns.get(threadId);
+    if (earlier && !isRetry) {
+      this.heldTurns.delete(threadId);
+      addUnread(threadId, earlier.map((t) => this.asText(t)));
+    }
 
     // 첫 턴이 아직 세션을 만드는 중이면 기다렸다가 그 대기열에 넣는다 (바로 보내면 세션이 둘로 갈라진다)
     for (let opening = this.startingTurns.get(threadId); opening && !session && !isRetry; opening = this.startingTurns.get(threadId)) {
@@ -1136,7 +1284,7 @@ export class SessionManager {
     const held = isVoice ? [] : takeUnread(threadId);
     const ownMessage = userMessage;
     // 이어 하라는 내부 안내는 사용자의 글이 아니므로 남기지 않는다
-    const isNotice = userMessage === RESTART_CONTINUE_PROMPT || userMessage === KEY_SWITCH_CONTINUE_PROMPT;
+    const isNotice = userMessage === RESTART_CONTINUE_PROMPT || userMessage === KEY_SWITCH_CONTINUE_PROMPT || userMessage === HELD_CONTINUE_PROMPT;
     const unread = { threadId, texts: isVoice ? [] : [...held, ...(isNotice ? [] : [this.asText({ userMessage, images, pendingImages, audioTranscriptions })])] };
     this.unreadTurns.add(unread);
     if (held.length > 0) userMessage = `[앞서 보냈지만 전해지지 않은 메시지. 아직 처리하지 않았으니 이번 메시지와 함께 처리하라]\n${held.join("\n\n")}\n\n[이번 메시지]\n${userMessage}`;
@@ -1652,6 +1800,15 @@ export class SessionManager {
       return;
     }
 
+    const holdable = (m: QueuedMessage) => m.images.length === 0 && m.pendingImages.length === 0 && !m.userMessage.startsWith(AGENT_MESSAGE_PREFIX);
+    if (this.restartDrain?.isHolding && isMainSession(session) && !this.isVoiceThread(threadId) && session.messageQueue.every(holdable)) {
+      for (const m of session.messageQueue.splice(0)) {
+        this.holdTurn(threadId, { channelId: session.channelId, projectPath: session.projectPath, thread, userMessage: m.userMessage,
+          images: m.images, pendingImages: m.pendingImages, audioTranscriptions: m.audioTranscriptions ?? [], userDiscordMessage: m.userDiscordMessage });
+      }
+      return;
+    }
+
     const nextMessage = session.messageQueue.shift()!;
     const remainingCount = session.messageQueue.length;
 
@@ -2010,9 +2167,24 @@ export class SessionManager {
     for (const turn of this.unreadTurns) addUnread(turn.threadId, turn.texts);
     this.unreadTurns.clear();
     for (const turn of this.startingTurns.values()) turn.abort();
+    const routes: Record<string, HeldRoute> = {};
     for (const session of this.sessions.values()) {
-      if (isMainSession(session) && !this.isVoiceThread(session.threadId)) addUnread(session.threadId, session.messageQueue.splice(0).map((m) => this.asText(m)));
+      if (!isMainSession(session) || this.isVoiceThread(session.threadId)) continue;
+      const queued = session.messageQueue.splice(0).map((m) => this.asText(m));
+      addUnread(session.threadId, queued);
+      // 쉬던 세션의 대기열은 재시작 뒤 이어서 처리한다 (돌던 세션은 자동 재개가 함께 전한다)
+      if (queued.length > 0 && !session.isProcessing) routes[session.threadId] = { channelId: session.channelId, projectPath: session.projectPath };
     }
+    // 안전 재시작을 기다리며 모아 둔 메시지는 재시작 직후 이어서 처리한다
+    for (const [threadId, list] of this.heldTurns) {
+      addUnread(threadId, list.map((t) => this.asText(t)));
+      const last = list[list.length - 1];
+      routes[threadId] = { channelId: last.channelId, projectPath: last.projectPath };
+    }
+    this.heldTurns.clear();
+    for (const [threadId, route] of this.pendingReplays) routes[threadId] ??= route;
+    this.pendingReplays.clear();
+    saveHeldRoutes(dataDir(), routes);
 
     const interrupted = Array.from(this.sessions.values())
       .filter((session) => session.isProcessing && isMainSession(session)).length;
@@ -2207,7 +2379,7 @@ ${description}
             : '알림';
 
           const formattedMessage = [
-            `[에이전트 메시지: ${message.from.alias || 'unknown'}]`,
+            `${AGENT_MESSAGE_PREFIX} ${message.from.alias || 'unknown'}]`,
             `타입: ${typeLabel}`,
             message.requestId ? `요청 ID: ${message.requestId}` : null,
             `내용: ${message.content}`,

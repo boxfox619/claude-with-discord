@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 /** 재시작 뒤 자동으로 이어갈 때 모델에 붙이는 안내 */
 export const RESTART_CONTINUE_PROMPT =
-  "[System] The bot process restarted while you were working, so your last turn was cut off. Continue the user's last request from where it stopped. Check the current state before redoing steps. If you had just run a bot restart/reload (e.g. pm2 reload claude-discord), it has already happened — do not run it again. Do not mention this notice.";
+  "[System] The bot process restarted while you were working, so your last turn was cut off. Continue the user's last request from where it stopped. Check the current state before redoing steps. If you had just run a bot restart (scripts/safe-restart.sh or pm2), it has already happened — do not run it again. Do not mention this notice.";
 
 export const RESUMING_NOTICE = "-# 봇이 다시 시작돼 하던 작업을 이어서 진행합니다.";
 

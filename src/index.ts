@@ -16,6 +16,8 @@ import { NightMode } from "./voice/nightMode.js";
 import { BoardSound } from "./voice/boardSound.js";
 import { ShortTitles } from "./voice/shortTitles.js";
 import type { Server } from "http";
+import { join } from "node:path";
+import { takeRestartRequest } from "./claude/restartDrain.js";
 import { loadApiKeys, startTokenAutoRefresh, stopTokenAutoRefresh, startBotTokenManager, stopBotTokenManager, startApiKeyMonitor, stopApiKeyMonitor } from "./services/claudeAuth.js";
 
 // Setup global error handlers early (before Discord client is ready)
@@ -152,5 +154,14 @@ async function shutdown() {
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+// 안전 재시작 (scripts/safe-restart.sh): 돌던 턴이 모두 끝나면 스스로 내려가고 pm2 가 다시 띄운다
+sessionManager.setupSafeRestart(() => void shutdown());
+process.on("SIGUSR2", () => {
+  if (isShuttingDown) return;
+  const req = takeRestartRequest(join(process.cwd(), "data"));
+  if (req.cancel) sessionManager.cancelSafeRestart();
+  else sessionManager.requestSafeRestart(req);
+});
 
 client.login(token);

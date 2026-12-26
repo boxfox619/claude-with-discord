@@ -235,7 +235,16 @@ export function handleMessageCreate(_config: AppConfig, sessionManager: SessionM
     }
 
     const content = message.content.trim();
-    const { images, pendingImages, audioTranscriptions } = await extractMedia(message);
+    // 사진·음성을 받는 동안 안전 재시작이 끼어들어 이 메시지를 잃지 않게 진행 중으로 센다.
+    // 받은 뒤 sendMessage 까지는 기다리는 곳이 없어 그 호출이 곧바로 이어서 센다
+    const received = sessionManager.trackIncoming();
+    let media: Awaited<ReturnType<typeof extractMedia>>;
+    try {
+      media = await extractMedia(message);
+    } finally {
+      received();
+    }
+    const { images, pendingImages, audioTranscriptions } = media;
 
     // Need either text, images, or audio
     if (!content && images.length === 0 && audioTranscriptions.length === 0) return;
@@ -270,12 +279,12 @@ export function handleMessageCreate(_config: AppConfig, sessionManager: SessionM
     // Handle deploy/restart commands for this bot
     const reloadCommands = ["!reload", "!restart", "!deploy", "재시작", "리로드"];
     if (reloadCommands.includes(content.toLowerCase())) {
-      await message.reply("🔄 Deploying...");
+      await message.reply("🔄 빌드한 뒤, 진행 중인 작업이 모두 끝나면 재시작합니다.");
       exec("/Volumes/T7/projects/claude-with-discord/scripts/deploy.sh", (error, stdout, stderr) => {
         if (error) {
           thread.send(`❌ Deploy failed:\n\`\`\`\n${stderr || error.message}\n\`\`\``);
         } else {
-          thread.send(`✅ Deploy successful:\n\`\`\`\n${stdout}\n\`\`\``);
+          thread.send(`✅ 빌드 완료, 재시작 예약:\n\`\`\`\n${stdout.slice(-1500)}\n\`\`\``);
         }
       });
       return;
